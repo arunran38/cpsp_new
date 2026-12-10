@@ -109,7 +109,7 @@ class LinkedPetitionCountsTest extends TestCase
         $inwardPendingAfter = Petition::filterByTab('inward')->count();
         $this->assertSame(0, $inwardPendingAfter);
 
-        // 4. Inward statistics: Total = 2 (original + linked), Processed = 2, Pending = 0
+        // 4. Inward statistics & Diagnostics: Active Total = 1 (original), Processed = 1, Pending = 0, Duplicates = 1
         $adminUser = User::factory()->create();
         $adminRole = Role::findByName('admin', 'web');
         $adminUser->assignRole($adminRole);
@@ -122,9 +122,10 @@ class LinkedPetitionCountsTest extends TestCase
         $targetSeatStat = collect($seatStats)->firstWhere('seat_id', $this->cpspSeat->seat_id);
 
         $this->assertNotNull($targetSeatStat);
-        $this->assertSame(2, $targetSeatStat['total']);
-        $this->assertSame(2, $targetSeatStat['processed']);
+        $this->assertSame(1, $targetSeatStat['total']);
+        $this->assertSame(1, $targetSeatStat['processed']);
         $this->assertSame(0, $targetSeatStat['pending']);
+        $this->assertSame(1, $targetSeatStat['duplicates']);
     }
 
     public function test_unlinking_petition_restores_previous_status_and_processing_state(): void

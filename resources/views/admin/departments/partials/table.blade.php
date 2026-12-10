@@ -68,6 +68,15 @@
     </table>
 </div>
 
+@if(($unassigned_dept_count ?? 0) > 0 && empty($search))
+    <div class="px-6 py-3 bg-amber-50/80 border-t border-amber-200 text-xs text-amber-800 flex items-center gap-2">
+        <i data-lucide="info" class="w-4 h-4 text-amber-600 shrink-0"></i>
+        <span>
+            <strong>Note:</strong> {{ $unassigned_dept_count }} active {{ \Illuminate\Support\Str::plural('petition', $unassigned_dept_count) }} within this filter have no Accused Department assigned and are excluded from the department totals above.
+        </span>
+    </div>
+@endif
+
 @if($analysis->hasPages())
     <div class="px-6 py-4 border-t border-slate-200 bg-slate-50">
         {{ $analysis->links() }}

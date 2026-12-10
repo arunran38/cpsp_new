@@ -17,6 +17,7 @@ use App\Http\Controllers\Concerns\ValidatesDateRange;
 use App\Http\Requests\StorePetitionRequest;
 use App\Http\Requests\UpdatePetitionRequest;
 use App\Services\PetitionService;
+use App\Services\PetitionStatisticsService;
 use App\Services\HashidService;
 use App\Services\TSectionPermissionRegistry;
 use App\Support\SafeExceptionHandler;
@@ -319,7 +320,15 @@ class PetitionController extends Controller
         ]);
 
         $realId = HashidService::decode($id) ?? $id;
-        $petition = Petition::with(['uploads', 'addresses', 'forwardings', 'decision', 'compliance', 'duplicates'])->findOrFail($realId);
+        $petition = Petition::with([
+            'uploads',
+            'addresses',
+            'forwardings',
+            'decision',
+            'compliance',
+            'originalPetition',
+            'duplicates',
+        ])->findOrFail($realId);
 
         // Security validation: Only petitions returned from seats can be deleted
         if (!$petition->is_returned_to_inward) {
@@ -344,30 +353,68 @@ class PetitionController extends Controller
             return back()->with('error', 'Cannot delete a petition with existing forwarding, decision, or processing history.');
         }
 
-        if ($petition->linked_petition_id !== null || $petition->duplicates->isNotEmpty()) {
-            return back()->with('error', 'Cannot delete a petition that has linked duplicates.');
+        $activeDuplicates = $petition->duplicates;
+        $hasOriginalLink = $petition->linked_petition_id !== null;
+        $hasActiveDuplicates = $activeDuplicates->isNotEmpty();
+
+        $canUnlinkForDelete = $user->canAccess('access admin dashboard')
+            || $user->hasRole(['super admin', 'Super Admin', 'developer', 'Developer', 'admin', 'Admin'])
+            || $user->canAccess('link petitions')
+            || $user->canLinkRelatedPetitions();
+
+        if ($hasOriginalLink || $hasActiveDuplicates) {
+            if (!$request->boolean('unlink_and_delete') || !$canUnlinkForDelete) {
+                if ($hasOriginalLink) {
+                    $originalReceipt = $petition->originalPetition?->receipt_no ?? ('ID ' . $petition->linked_petition_id);
+                    return back()->with('error', "Cannot delete: this petition is linked to Receipt No: {$originalReceipt}. Please unlink it first.");
+                }
+
+                $dupCount = $activeDuplicates->count();
+                $dupReceipts = $activeDuplicates->pluck('receipt_no')->filter()->take(5)->implode(', ');
+                $suffix = $dupCount > 5 ? ', ...' : '';
+                return back()->with('error', "Cannot delete: {$dupCount} linked duplicate(s) exist ({$dupReceipts}{$suffix}). Please unlink them first.");
+            }
         }
 
         $receiptNo = $petition->receipt_no ?? ('ID ' . $petition->petition_id);
         $deletionReason = $request->input('deletion_reason');
+        $currentSeatId = $user->currentSeatUser()?->seat_id;
 
-        DB::transaction(function () use ($petition, $receiptNo, $deletionReason, $user) {
+        DB::transaction(function () use ($petition, $receiptNo, $deletionReason, $user, $currentSeatId, $hasOriginalLink) {
+            $unlinkedRefs = [];
+
+            if ($hasOriginalLink) {
+                $unlinkedRefs[] = $petition->originalPetition?->receipt_no ?? ('ID ' . $petition->linked_petition_id);
+                $petition->forceFill(['linked_petition_id' => null])->save();
+            }
+
+            foreach ($petition->duplicates()->withTrashed()->get() as $child) {
+                if ($child->trashed()) {
+                    $child->forceFill(['linked_petition_id' => null])->save();
+                    continue;
+                }
+
+                $unlinkedRefs[] = $child->receipt_no ?? ('ID ' . $child->petition_id);
+                $this->unlinkPetitionRecord($child, $user, $currentSeatId, $petition);
+            }
+
             // 1. Audit log before deletion
             $complainant = $petition->addresses->firstWhere('person_type', 'Complainant')?->person_name;
             AuditLog::record(
                 action: 'PERMANENT_DELETE',
                 module: 'Inward',
                 description: "Inward petition #{$receiptNo} permanently deleted. Reason: {$deletionReason}",
-                properties: [
+                properties: array_filter([
                     'petition_id' => $petition->petition_id,
                     'receipt_no' => $receiptNo,
                     'complainant' => $complainant,
                     'seat_id' => $petition->seat_id,
                     'return_reason' => $petition->return_reason,
                     'deletion_reason' => $deletionReason,
+                    'unlinked_references' => $unlinkedRefs ?: null,
                     'deleted_by_user_id' => $user->user_id,
                     'deleted_by_name' => $user->name,
-                ],
+                ], fn($val) => $val !== null),
                 user: $user
             );
 
@@ -616,9 +663,10 @@ class PetitionController extends Controller
             || $user->canAccess('view seat diagnostics')
             || $isPendencyRoute;
 
-        $origin = $canFilterOrigin ? $request->input('origin', 'inward') : 'inward';
+        $defaultOrigin = $isPendencyRoute ? 'all' : 'inward';
+        $origin = $canFilterOrigin ? $request->input('origin', $defaultOrigin) : 'inward';
         if (!in_array($origin, ['inward', 'direct', 'all'], true)) {
-            $origin = 'inward';
+            $origin = $defaultOrigin;
         }
 
         $originLabel = match ($origin) {
@@ -627,10 +675,11 @@ class PetitionController extends Controller
             default => 'Inward Registered',
         };
 
+        $statsService = app(PetitionStatisticsService::class);
         $inwardSeatIds = Seat::getInwardSeatIds();
 
         // 1. Fetch eligible creators based on the selected origin and user access
-        $creators = $this->getEligibleCreators($inwardSeatIds, $origin, $user);
+        $creators = $statsService->getEligibleCreators($inwardSeatIds, $origin, $user);
 
         // 2. Resolve creator filter with strict backend security
         $canCreateInward = $user->canAccess('create inward petitions')
@@ -717,58 +766,12 @@ class PetitionController extends Controller
             $section = 't_section';
         }
 
-        $tSeatIds = Seat::getTSectionSeatIds();
-
-        $cpspConstraint = function ($q) {
-            $q->where(function ($sq) {
-                $sq->whereHas('roles', fn($r) => $r->whereIn('name', ['CPSP', 'cpsp']))
-                   ->orWhereHas('activeAssignment.user.roles', fn($r) => $r->whereIn('name', ['CPSP', 'cpsp']))
-                   ->orWhere(function ($nameQuery) {
-                       $nameQuery->where('seat_name', 'like', 'CPSP%');
-                   });
-            })
-            ->where('seat_name', 'not like', 'SS %')
-            ->where('seat_name', 'not like', '%SS CPSP%')
-            ->where('seat_name', 'not like', '%Superintendent%')
-            ->whereDoesntHave('roles', fn($r) => $r->whereIn('name', [
-                'SS CPSP', 'ss cpsp', 'Superintendent', 'superintendent', 'Inward', 'inward',
-                'T Section', 't section', 'T-Section', 't-section'
-            ]));
-        };
-
         $seatsQuery = Seat::with(['activeAssignment.user'])
-            ->where('is_active', true);
+            ->operationalForSection($section, $canViewTSection);
 
-        $tSectionConstraint = function ($q) use ($tSeatIds) {
-            $q->whereIn('seat_id', $tSeatIds)
-              ->orWhere('seat_name', 'like', '%T Section%')
-              ->orWhere('seat_name', 'like', '%T-Section%')
-              ->orWhere('seat_name', 'like', 'T-%')
-              ->orWhere('seat_name', 'like', 'T1%')
-              ->orWhere('seat_name', 'like', 'T2%')
-              ->orWhere('seat_name', 'like', 'T3%')
-              ->orWhereHas('roles', fn($r) => $r->whereIn('name', [
-                  'T Section', 't section', 'T-Section', 't-section',
-              ]));
-        };
-
-        if ($section === 't_section') {
-            $seatsQuery->where($tSectionConstraint);
-        } elseif ($section === 'all' && $canViewTSection) {
-            $seatsQuery->where(function ($q) use ($cpspConstraint, $tSectionConstraint) {
-                $q->where($cpspConstraint)->orWhere($tSectionConstraint);
-            });
-        } else {
+        if ($section !== 't_section' && !($section === 'all' && $canViewTSection)) {
             $section = 'cpsp';
-            $seatsQuery->where($cpspConstraint);
         }
-
-        $seatsQuery->where('seat_name', 'not like', 'SS %')
-                   ->where('seat_name', 'not like', '%SS CPSP%')
-                   ->where('seat_name', 'not like', '%Superintendent%')
-                   ->whereDoesntHave('roles', fn($r) => $r->whereIn('name', [
-                       'SS CPSP', 'ss cpsp', 'Superintendent', 'superintendent', 'Inward', 'inward',
-                   ]));
 
         // Scoping for operational CPSP seat occupants without global stats viewing permissions:
         // If the user is currently occupying a CPSP operational seat, restrict the view
@@ -785,91 +788,25 @@ class PetitionController extends Controller
         $seats = Seat::sortCollection($seatsQuery->get());
         $includedSeatIds = $seats->pluck('seat_id')->toArray();
 
-        $petitionsQuery = Petition::whereIn('seat_id', $includedSeatIds)
-            ->excludeTSectionIfNotAuthorized($user);
+        $statsFilters = [
+            'origin' => $origin,
+            'creator_id' => $targetCreatorUser?->user_id,
+            'date_from' => $dateFrom,
+            'date_to' => $dateTo,
+        ];
 
-        // Apply Origin Filter
-        if ($origin === 'direct') {
-            $petitionsQuery->whereNot(function ($q) {
-                $q->originatedFromInward();
-            });
-        } elseif ($origin === 'all') {
-            // Include all petitions assigned to included seats
-        } else {
-            // Default: 'inward'
-            $origin = 'inward';
-            $petitionsQuery->originatedFromInward();
-        }
+        $seatComputed = $statsService->getSeatStatistics($seats, $user, $statsFilters);
+        $seatStats = $seatComputed['seatStats'];
+        $summaryTotals = $seatComputed['summaryTotals'];
 
-        // Apply Creator Filter
-        if ($targetCreatorUser) {
-            $petitionsQuery->where('petitions.user_id', $targetCreatorUser->user_id);
-        }
-
-        if ($dateFrom) {
-            $petitionsQuery->where(function($q) use ($dateFrom) {
-                $q->whereDate('date_of_petition_received', '>=', $dateFrom)
-                  ->orWhere(function($sub) use ($dateFrom) {
-                      $sub->whereNull('date_of_petition_received')
-                          ->whereDate('created_at', '>=', $dateFrom);
-                  })
-                  ->orWhere(function($sub) use ($dateFrom) {
-                      $sub->whereDate('processed_at', '>=', $dateFrom);
-                  });
-            });
-        }
-        if ($dateTo) {
-            $petitionsQuery->where(function($q) use ($dateTo) {
-                $q->whereDate('date_of_petition_received', '<=', $dateTo)
-                  ->orWhere(function($sub) use ($dateTo) {
-                      $sub->whereNull('date_of_petition_received')
-                          ->whereDate('created_at', '<=', $dateTo);
-                  })
-                  ->orWhere(function($sub) use ($dateTo) {
-                      $sub->whereDate('processed_at', '<=', $dateTo);
-                  });
-            });
-        }
-
-        // Optimize: Use SQL GROUP BY aggregation instead of loading all petitions into PHP memory
-        $statsBySeat = (clone $petitionsQuery)
-            ->selectRaw("
-                seat_id,
-                COUNT(*) as total_count,
-                COUNT(CASE WHEN status = 'Received' AND linked_petition_id IS NULL THEN 1 END) as received,
-                COUNT(CASE WHEN status = 'Forwarded' THEN 1 END) as forwarded,
-                COUNT(CASE WHEN status = 'VR_Received' THEN 1 END) as vrs,
-                COUNT(CASE WHEN status IN ('Sent_to_Govt', 'Sent_to_SPC', 'Internal_Vigilance', 'Closed') THEN 1 END) as decisions,
-                COUNT(CASE WHEN is_cpsp_processed = 1 THEN 1 END) as processed,
-                COUNT(CASE WHEN is_cpsp_processed = 0 AND is_returned_to_inward = 0 AND linked_petition_id IS NULL AND status != 'Duplicate' THEN 1 END) as pending
-            ")
-            ->whereNotNull('seat_id')
-            ->groupBy('seat_id')
-            ->get()
-            ->keyBy('seat_id');
-
-        $totalAllPetitions = (clone $petitionsQuery)->count();
-
-        [$seatStats, $summaryTotals] = $this->calculateSeatStats($seats, $statsBySeat, $totalAllPetitions);
-
-        // Query statistics grouped by creator (user_id)
-        $statsByCreator = (clone $petitionsQuery)
-            ->selectRaw("
-                petitions.user_id,
-                COUNT(*) as total_count,
-                COUNT(CASE WHEN status = 'Received' AND linked_petition_id IS NULL THEN 1 END) as received,
-                COUNT(CASE WHEN status = 'Forwarded' THEN 1 END) as forwarded,
-                COUNT(CASE WHEN status = 'VR_Received' THEN 1 END) as vrs,
-                COUNT(CASE WHEN status IN ('Sent_to_Govt', 'Sent_to_SPC', 'Internal_Vigilance', 'Closed') THEN 1 END) as decisions,
-                COUNT(CASE WHEN is_cpsp_processed = 1 THEN 1 END) as processed,
-                COUNT(CASE WHEN is_cpsp_processed = 0 AND is_returned_to_inward = 0 AND linked_petition_id IS NULL AND status != 'Duplicate' THEN 1 END) as pending
-            ")
-            ->whereNotNull('petitions.user_id')
-            ->groupBy('petitions.user_id')
-            ->get()
-            ->keyBy('user_id');
-
-        [$creatorStats, $creatorSummaryTotals] = $this->calculateCreatorStats($creators, $statsByCreator, $targetCreatorUser, $origin);
+        $creatorComputed = $statsService->getCreatorStatistics(
+            $creators,
+            $user,
+            array_merge($statsFilters, ['seat_ids' => $includedSeatIds]),
+            $targetCreatorUser
+        );
+        $creatorStats = $creatorComputed['creatorStats'];
+        $creatorSummaryTotals = $creatorComputed['creatorSummaryTotals'];
 
         // Handle Excel Export
         if ($request->input('export') === 'csv') {
@@ -909,6 +846,7 @@ class PetitionController extends Controller
             'canCreateInward',
             'canFilterOrigin',
             'origin',
+            'defaultOrigin',
             'originLabel',
             'creatorStats',
             'creatorSummaryTotals'
@@ -976,6 +914,8 @@ class PetitionController extends Controller
                 $petition->description = 'Registered as a duplicate of Receipt No: ' . $originalPetition->receipt_no;
                 $petition->linked_petition_id = $originalPetition->petition_id;
                 $petition->user_id = $request->user()->user_id;
+                $petition->seat_id = $currentSeat?->seat_id ?? $originalPetition->seat_id;
+                $petition->created_by_seat_id = $currentSeat?->seat_id;
                 $petition->status = Petition::STATUS_DUPLICATE;
                 $petition->is_cpsp_processed = true;
                 $petition->processed_at = now();
@@ -1460,30 +1400,9 @@ class PetitionController extends Controller
         $isCrossSection = $originalPetition && ($petition->isTSection() !== $originalPetition->isTSection());
 
         $user = Auth::user();
-        $currentSeat = $user?->currentSeatUser();
+        $currentSeatId = $user?->currentSeatUser()?->seat_id;
 
-        if ($isCrossSection) {
-            // Cross-section unlink: Clear link without altering status or processing
-            $petition->update([
-                'linked_petition_id' => null,
-                'updated_by_user_id' => $user->user_id ?? $user->id,
-                'updated_by_seat_id' => $currentSeat?->seat_id,
-            ]);
-        } else {
-            $wasProcessedBeforeLinking = $petition->previous_status && $petition->previous_status !== Petition::STATUS_RECEIVED;
-
-            $petition->update([
-                'linked_petition_id' => null,
-                'status' => $petition->previous_status ?: Petition::STATUS_RECEIVED,
-                'previous_status' => null,
-                'is_cpsp_processed' => (bool)$wasProcessedBeforeLinking,
-                'processed_at' => $wasProcessedBeforeLinking ? $petition->processed_at : null,
-                'processed_by_user_id' => $wasProcessedBeforeLinking ? $petition->processed_by_user_id : null,
-                'processed_by_seat_id' => $wasProcessedBeforeLinking ? $petition->processed_by_seat_id : null,
-                'updated_by_user_id' => $user->user_id ?? $user->id,
-                'updated_by_seat_id' => $currentSeat?->seat_id,
-            ]);
-        }
+        $this->unlinkPetitionRecord($petition, $user, $currentSeatId, $originalPetition);
 
         if ($isCrossSection) {
             return redirect()->route('petitions.show', $petition->hashid)->with('success', 'Cross-section petition reference unlinked successfully.');
@@ -1692,58 +1611,12 @@ class PetitionController extends Controller
     private function getUnifiedCounts()
     {
         $user = Auth::user();
-        $query = $this->applyPetitionAccessScope(Petition::query(), $user)
-            ->whereNull('linked_petition_id');
+        $query = $this->applyPetitionAccessScope(Petition::query(), $user);
 
         $isTSectionOnly = $user && !$user->canAccessCpspSection() && $user->canAccessTSection() && !$user->canAccess('access admin dashboard');
-        $tSeatIds = Seat::getTSectionSeatIds();
+        $tSeatIds = $isTSectionOnly ? Seat::getTSectionSeatIds() : null;
 
-        // Optimize: Perform single SQL aggregation instead of loading all models into PHP memory
-        if ($isTSectionOnly && !empty($tSeatIds)) {
-            $tSeatsList = implode(',', array_map('intval', $tSeatIds));
-            $stats = $query->selectRaw("
-                COUNT(DISTINCT CASE WHEN is_cpsp_processed = 0 AND is_returned_to_inward = 0 AND petitions.seat_id IN ($tSeatsList) THEN petitions.petition_id END) as inward,
-                COUNT(DISTINCT CASE WHEN is_cpsp_processed = 1 AND petitions.seat_id IN ($tSeatsList) THEN petitions.petition_id END) as all_count,
-                COUNT(DISTINCT CASE WHEN status = ? AND is_cpsp_processed = 1 AND petitions.seat_id IN ($tSeatsList) THEN petitions.petition_id END) as received,
-                COUNT(DISTINCT CASE WHEN status = ? AND petitions.seat_id IN ($tSeatsList) THEN petitions.petition_id END) as forwarded,
-                COUNT(DISTINCT CASE WHEN status = ? AND petitions.seat_id IN ($tSeatsList) THEN petitions.petition_id END) as vrs,
-                COUNT(DISTINCT CASE WHEN status IN (?, ?, ?, ?) AND petitions.seat_id IN ($tSeatsList) THEN petitions.petition_id END) as decisions
-            ", [
-                Petition::STATUS_RECEIVED,
-                Petition::STATUS_FORWARDED,
-                Petition::STATUS_VR_RECEIVED,
-                Petition::STATUS_SENT_TO_GOVT,
-                Petition::STATUS_SENT_TO_SPC,
-                Petition::STATUS_INTERNAL_VIGILANCE,
-                Petition::STATUS_CLOSED
-            ])->first();
-        } else {
-            $stats = $query->selectRaw("
-                COUNT(DISTINCT CASE WHEN is_cpsp_processed = 0 AND is_returned_to_inward = 0 THEN petitions.petition_id END) as inward,
-                COUNT(DISTINCT CASE WHEN is_cpsp_processed = 1 THEN petitions.petition_id END) as all_count,
-                COUNT(DISTINCT CASE WHEN status = ? AND is_cpsp_processed = 1 THEN petitions.petition_id END) as received,
-                COUNT(DISTINCT CASE WHEN status = ? THEN petitions.petition_id END) as forwarded,
-                COUNT(DISTINCT CASE WHEN status = ? THEN petitions.petition_id END) as vrs,
-                COUNT(DISTINCT CASE WHEN status IN (?, ?, ?, ?) THEN petitions.petition_id END) as decisions
-            ", [
-                Petition::STATUS_RECEIVED,
-                Petition::STATUS_FORWARDED,
-                Petition::STATUS_VR_RECEIVED,
-                Petition::STATUS_SENT_TO_GOVT,
-                Petition::STATUS_SENT_TO_SPC,
-                Petition::STATUS_INTERNAL_VIGILANCE,
-                Petition::STATUS_CLOSED
-            ])->first();
-        }
-
-        return [
-            'inward' => (int) ($stats->inward ?? 0),
-            'all' => (int) ($stats->all_count ?? 0),
-            'received' => (int) ($stats->received ?? 0),
-            'forwarded' => (int) ($stats->forwarded ?? 0),
-            'vrs' => (int) ($stats->vrs ?? 0),
-            'decisions' => (int) ($stats->decisions ?? 0),
-        ];
+        return app(PetitionStatisticsService::class)->getUnifiedTabCounts($query, $tSeatIds);
     }
 
     /**
@@ -1753,8 +1626,8 @@ class PetitionController extends Controller
     {
         $user = Auth::user();
         $query = $this->applyPetitionAccessScope(Petition::query(), $user)
-            ->whereIn('petitions.status', [Petition::STATUS_SENT_TO_GOVT, Petition::STATUS_SENT_TO_SPC, Petition::STATUS_INTERNAL_VIGILANCE, Petition::STATUS_CLOSED])
-            ->whereNull('petitions.linked_petition_id');
+            ->activeForCounts()
+            ->whereIn('petitions.status', Petition::FINAL_DECISION_STATUSES);
 
         $isTSectionOnly = $user && !$user->canAccessCpspSection() && $user->canAccessTSection() && !$user->canAccess('access admin dashboard');
         if ($isTSectionOnly) {
@@ -1763,31 +1636,28 @@ class PetitionController extends Controller
         }
 
         // Optimize: Join only the latest active (non-deleted) decision per petition to prevent duplicates
-        $stats = $query->leftJoin('decisions', function ($join) {
-            $join->on('decisions.decision_id', '=', \Illuminate\Support\Facades\DB::raw('(
-                SELECT d.decision_id 
-                FROM decisions d 
-                WHERE d.petition_id = petitions.petition_id 
-                  AND d.deleted_at IS NULL 
-                ORDER BY d.decision_id DESC 
-                LIMIT 1
-            )'));
-        })->selectRaw("
+        $stats = app(PetitionStatisticsService::class)->joinLatestDecision($query)->selectRaw("
             COUNT(DISTINCT petitions.petition_id) as total_all,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'VC' THEN petitions.petition_id END) as count_vc,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'VE' THEN petitions.petition_id END) as count_ve,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'PE' THEN petitions.petition_id END) as count_pe,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'SC' THEN petitions.petition_id END) as count_sc,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'CV' THEN petitions.petition_id END) as count_cv,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision IN ('IV', 'Internal Vigilance') THEN petitions.petition_id END) as count_iv,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'ICell' THEN petitions.petition_id END) as count_icell,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'Closed' THEN petitions.petition_id END) as count_closed,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'Sent to Govt' THEN petitions.petition_id END) as count_sent_to_govt,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'Sent to SPC' THEN petitions.petition_id END) as count_sent_to_spc,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'Sent to Govt' AND decisions.govt_recommendation_type = '17 A Sanction' THEN petitions.petition_id END) as count_17a,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'Sent to Govt' AND decisions.govt_recommendation_type = 'Report with Recommendations' THEN petitions.petition_id END) as count_rep_with_rec,
-            COUNT(DISTINCT CASE WHEN decisions.final_decision = 'Sent to Govt' AND decisions.govt_recommendation_type = 'No Recommendations' THEN petitions.petition_id END) as count_no_rec
-        ")->first();
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision = 'VC' THEN petitions.petition_id END) as count_vc,
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision = 'VE' THEN petitions.petition_id END) as count_ve,
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision = 'PE' THEN petitions.petition_id END) as count_pe,
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision = 'SC' THEN petitions.petition_id END) as count_sc,
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision IN ('CV', 'CS') THEN petitions.petition_id END) as count_cv,
+            COUNT(DISTINCT CASE WHEN (latest_decision.final_decision IN ('IV', 'Internal Vigilance', 'Internal_Vigilance') OR (latest_decision.final_decision IS NULL AND petitions.status = ?)) THEN petitions.petition_id END) as count_iv,
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision = 'ICell' THEN petitions.petition_id END) as count_icell,
+            COUNT(DISTINCT CASE WHEN (latest_decision.final_decision = 'Closed' OR (latest_decision.final_decision IS NULL AND petitions.status IN (?, ?))) THEN petitions.petition_id END) as count_closed,
+            COUNT(DISTINCT CASE WHEN (latest_decision.final_decision = 'Sent to Govt' OR (latest_decision.final_decision IS NULL AND petitions.status = ?)) THEN petitions.petition_id END) as count_sent_to_govt,
+            COUNT(DISTINCT CASE WHEN (latest_decision.final_decision = 'Sent to SPC' OR (latest_decision.final_decision IS NULL AND petitions.status = ?)) THEN petitions.petition_id END) as count_sent_to_spc,
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision = 'Sent to Govt' AND latest_decision.govt_recommendation_type = '17 A Sanction' THEN petitions.petition_id END) as count_17a,
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision = 'Sent to Govt' AND latest_decision.govt_recommendation_type = 'Report with Recommendations' THEN petitions.petition_id END) as count_rep_with_rec,
+            COUNT(DISTINCT CASE WHEN latest_decision.final_decision = 'Sent to Govt' AND latest_decision.govt_recommendation_type = 'No Recommendations' THEN petitions.petition_id END) as count_no_rec
+        ", [
+            Petition::STATUS_INTERNAL_VIGILANCE,
+            Petition::STATUS_CLOSED,
+            Petition::STATUS_CLOSED_BY_GOVT,
+            Petition::STATUS_SENT_TO_GOVT,
+            Petition::STATUS_SENT_TO_SPC,
+        ])->first();
 
         $decisionCounts = [
             'All' => (int) ($stats->total_all ?? 0),
@@ -1829,33 +1699,44 @@ class PetitionController extends Controller
         $tab = $request->input('tab', $defaultTab);
 
         $shouldIncludeDuplicates = $request->boolean('include_duplicates') || $includeDuplicates;
+        $allowDuplicateRows = $shouldIncludeDuplicates
+            || $request->filled('receipt_no')
+            || $request->filled('petition_number_at_unit')
+            || $request->filled('search');
 
-        // Apply filters using scopes
+        // Apply filters using unified scopes
         if ($isReports) {
-            // Master Reports: only processed petitions (is_cpsp_processed = true) are to be viewed.
-            $query->where('is_cpsp_processed', true);
+            // Master Reports: only processed, non-returned petitions are viewed.
+            $query->where('petitions.is_cpsp_processed', true)
+                  ->where('petitions.is_returned_to_inward', false);
             if ($tab !== 'all' && $tab !== '') {
-                $query->filterByTab($tab);
+                if ($allowDuplicateRows && $tab === 'received') {
+                    $query->whereIn('petitions.status', [Petition::STATUS_RECEIVED, Petition::STATUS_DUPLICATE]);
+                } else {
+                    $query->filterByTab($tab);
+                }
+            } elseif (!$allowDuplicateRows) {
+                $query->where('petitions.status', '!=', Petition::STATUS_DUPLICATE);
             }
-        } elseif ($shouldIncludeDuplicates && $tab === 'received') {
-            // When exporting processed petitions, include duplicate petitions that were processed/linked
-            $query->where(function ($q) {
-                $q->where('status', Petition::STATUS_RECEIVED)
-                  ->orWhere('status', Petition::STATUS_DUPLICATE);
-            })->where('is_cpsp_processed', true);
+        } elseif ($allowDuplicateRows && $tab === 'received') {
+            $query->whereIn('petitions.status', [Petition::STATUS_RECEIVED, Petition::STATUS_DUPLICATE])
+                  ->where('petitions.is_cpsp_processed', true)
+                  ->where('petitions.is_returned_to_inward', false);
+        } elseif ($allowDuplicateRows && $tab === 'all') {
+            $query->where('petitions.is_cpsp_processed', true)
+                  ->where('petitions.is_returned_to_inward', false);
         } else {
             $query->filterByTab($tab);
+        }
+
+        if ($request->filled('origin') && in_array($request->input('origin'), ['inward', 'direct', 'all'], true)) {
+            $query->applyOriginFilter($request->input('origin'));
         }
 
         $query->filterByStatus($request->status, $tab)
               ->filterByRecommendationType($request->recommendation_type, $request->status)
               ->search($request->search, $request->search_type)
               ->filterDates($request->date_from, $request->date_to, $request->status, $tab);
-
-        // Hide duplicate (linked) petitions unless explicitly requested via include_duplicates, or explicitly searched
-        if (!$shouldIncludeDuplicates && !$request->filled('receipt_no') && !$request->filled('petition_number_at_unit') && !$request->filled('search')) {
-            $query->whereNull('linked_petition_id');
-        }
 
         // Additional field filters
         if ($request->filled('receipt_no')) {
@@ -1987,7 +1868,7 @@ class PetitionController extends Controller
         $transfersQuery = Petition::with([
             'seat.activeAssignment.user', 'user', 'addresses', 
             'originalPetition.addresses', 'cpspOpenedByUser', 'cpspOpenedBySeat', 
-            'returnedByUser', 'processedByUser', 'processedBySeat', 'originalPetition'
+            'returnedByUser', 'processedByUser', 'processedBySeat', 'originalPetition', 'duplicates'
         ])->accessibleInwardPetitions($user, $request->input('scope'));
 
         if ($request->filled('creator_id')) {
@@ -2024,96 +1905,11 @@ class PetitionController extends Controller
             });
         }
 
-        if (!empty($filters['date_from'])) {
-            $transfersQuery->where(function($q) use ($filters) {
-                $q->whereDate('date_of_petition_received', '>=', $filters['date_from'])
-                  ->orWhere(function($sub) use ($filters) {
-                      $sub->whereNull('date_of_petition_received')
-                          ->whereDate('created_at', '>=', $filters['date_from']);
-                  })
-                  ->orWhere(function($sub) use ($filters) {
-                      $sub->whereDate('processed_at', '>=', $filters['date_from']);
-                  });
-            });
-        }
-
-        if (!empty($filters['date_to'])) {
-            $transfersQuery->where(function($q) use ($filters) {
-                $q->whereDate('date_of_petition_received', '<=', $filters['date_to'])
-                  ->orWhere(function($sub) use ($filters) {
-                      $sub->whereNull('date_of_petition_received')
-                          ->whereDate('created_at', '<=', $filters['date_to']);
-                  })
-                  ->orWhere(function($sub) use ($filters) {
-                      $sub->whereDate('processed_at', '<=', $filters['date_to']);
-                  });
-            });
+        if (!empty($filters['date_from']) || !empty($filters['date_to'])) {
+            $transfersQuery->applyDateRange($filters['date_from'] ?? null, $filters['date_to'] ?? null);
         }
 
         return $transfersQuery;
-    }
-
-    /**
-     * Compute aggregated statistics per seat and summary totals.
-     */
-    private function calculateSeatStats($seats, $statsBySeat, int $totalAllPetitions): array
-    {
-        $seatStats = [];
-        $totalReceived = 0;
-        $totalForwarded = 0;
-        $totalVrs = 0;
-        $totalDecisions = 0;
-        $totalSentSum = 0;
-        $totalProcessedSum = 0;
-        $totalPendingSum = 0;
-
-        foreach ($seats as $seat) {
-            $seatData = $statsBySeat->get($seat->seat_id);
-            $totalCount = (int) ($seatData->total_count ?? 0);
-
-            $received = (int) ($seatData->received ?? 0);
-            $forwarded = (int) ($seatData->forwarded ?? 0);
-            $vrs = (int) ($seatData->vrs ?? 0);
-            $decisions = (int) ($seatData->decisions ?? 0);
-            $totalSent = $totalCount;
-            $processed = (int) ($seatData->processed ?? 0);
-            $pending = (int) ($seatData->pending ?? 0);
-
-            $totalReceived += $received;
-            $totalForwarded += $forwarded;
-            $totalVrs += $vrs;
-            $totalDecisions += $decisions;
-            $totalSentSum += $totalSent;
-            $totalProcessedSum += $processed;
-            $totalPendingSum += $pending;
-
-            $seatStats[] = [
-                'seat_id' => $seat->seat_id,
-                'seat_name' => $seat->seat_name,
-                'occupant' => $seat->activeAssignment?->user?->name ?? 'Vacant',
-                'total' => $totalCount,
-                'received' => $received,
-                'forwarded' => $forwarded,
-                'vrs' => $vrs,
-                'decisions' => $decisions,
-                'total_sent' => $totalSent,
-                'processed' => $processed,
-                'pending' => $pending,
-            ];
-        }
-
-        $summaryTotals = [
-            'total' => $totalAllPetitions,
-            'received' => $totalReceived,
-            'forwarded' => $totalForwarded,
-            'vrs' => $totalVrs,
-            'decisions' => $totalDecisions,
-            'totalSent' => $totalSentSum,
-            'processed' => $totalProcessedSum,
-            'pending' => $totalPendingSum,
-        ];
-
-        return [$seatStats, $summaryTotals];
     }
 
     /**
@@ -2178,7 +1974,7 @@ class PetitionController extends Controller
             ), $filename);
         }
 
-        $filename = "inward_seat_statistics{$originSuffix}{$sectionSuffix}{$creatorSuffix}{$periodSuffix}_" . now()->format('Ymd_His') . ".xlsx";
+        $filename = ($isPendencyRoute ? 'pendency_details' : 'inward_seat_statistics') . "{$originSuffix}{$sectionSuffix}{$creatorSuffix}{$periodSuffix}_" . now()->format('Ymd_His') . ".xlsx";
 
         return Excel::download(new InwardStatisticsExport(
             $seatStats, 
@@ -2189,134 +1985,9 @@ class PetitionController extends Controller
             $section,
             $selectedCreatorLabel,
             $origin,
-            $originLabel
+            $originLabel,
+            $isPendencyRoute
         ), $filename);
-    }
-
-    /**
-     * Calculate creator statistics.
-     */
-    private function calculateCreatorStats(
-        $creators,
-        $statsByCreator,
-        ?User $targetCreatorUser,
-        string $origin = 'inward'
-    ): array {
-        $creatorStats = [];
-        $totalCreatedSum = 0;
-        $totalProcessedSum = 0;
-        $totalPendingSum = 0;
-
-        if ($targetCreatorUser) {
-            $userList = collect([$targetCreatorUser]);
-        } else {
-            $additionalUserIds = $statsByCreator->keys()->diff($creators->pluck('user_id'));
-            $additionalUsers = $additionalUserIds->isNotEmpty()
-                ? User::withTrashed()->with(['seatUsers.seat.roles', 'roles'])->whereIn('user_id', $additionalUserIds)->get()
-                : collect();
-
-            $userList = $creators->concat($additionalUsers);
-        }
-
-        $processedUserIds = [];
-
-        foreach ($userList as $cUser) {
-            $userId = (int) $cUser->user_id;
-            if (isset($processedUserIds[$userId])) {
-                continue;
-            }
-            $processedUserIds[$userId] = true;
-
-            $data = $statsByCreator->get($userId);
-            $totalCreated = (int) ($data->total_count ?? 0);
-            $processed = (int) ($data->processed ?? 0);
-            $pending = (int) ($data->pending ?? 0);
-
-            $activeSeat = $cUser->seatUsers
-                ?->where('is_active', true)
-                ->first(fn($su) => $su->seat !== null)
-                ?->seat;
-
-            $seatName = $activeSeat ? $activeSeat->seat_name : null;
-
-            // When viewing all creators, omit users who have 0 created petitions in this filter scope.
-            // When a specific creator is explicitly targeted, show their row even if 0.
-            if (!$targetCreatorUser && $totalCreated === 0) {
-                continue;
-            }
-
-            $section = 'Inward Section';
-            if ($seatName) {
-                if (stripos($seatName, 'CPSP') !== false) {
-                    $section = 'CPSP';
-                } elseif (stripos($seatName, 'T-Section') !== false || stripos($seatName, 'T Section') !== false || stripos($seatName, 'T-') === 0 || stripos($seatName, 'T1') === 0 || stripos($seatName, 'T2') === 0 || stripos($seatName, 'T3') === 0) {
-                    $section = 'T-Section';
-                } elseif (stripos($seatName, 'Inward') !== false) {
-                    $section = 'Inward Section';
-                } else {
-                    $section = $seatName;
-                }
-            }
-
-            $creatorStats[] = [
-                'user_id' => $userId,
-                'name' => $cUser->name,
-                'display_name' => $cUser->inward_display_name ?? ($seatName ? "{$cUser->name} ({$seatName})" : $cUser->name),
-                'designation' => $cUser->designation ?? 'Staff',
-                'seat_name' => $seatName ?? 'Not Assigned',
-                'section' => $section,
-                'pen' => $cUser->pen,
-                'total_created' => $totalCreated,
-                'processed' => $processed,
-                'pending' => $pending,
-            ];
-
-            $totalCreatedSum += $totalCreated;
-            $totalProcessedSum += $processed;
-            $totalPendingSum += $pending;
-        }
-
-        // Catch any remaining IDs that might not have a User model
-        $missingIds = $statsByCreator->keys()->diff(array_keys($processedUserIds));
-        foreach ($missingIds as $mId) {
-            $data = $statsByCreator->get($mId);
-            $totalCreated = (int) ($data->total_count ?? 0);
-            $processed = (int) ($data->processed ?? 0);
-            $pending = (int) ($data->pending ?? 0);
-
-            $creatorStats[] = [
-                'user_id' => (int) $mId,
-                'name' => "User #{$mId}",
-                'display_name' => "User #{$mId}",
-                'designation' => 'Staff',
-                'seat_name' => 'Not Assigned',
-                'section' => 'Inward Section',
-                'pen' => null,
-                'total_created' => $totalCreated,
-                'processed' => $processed,
-                'pending' => $pending,
-            ];
-
-            $totalCreatedSum += $totalCreated;
-            $totalProcessedSum += $processed;
-            $totalPendingSum += $pending;
-        }
-
-        // Sort creators: highest total_created first, then alphabetical by name
-        usort($creatorStats, function ($a, $b) {
-            if ($b['total_created'] === $a['total_created']) {
-                return strcasecmp($a['name'], $b['name']);
-            }
-            return $b['total_created'] <=> $a['total_created'];
-        });
-
-        $creatorSummaryTotals = [
-            'totalCreated' => $totalCreatedSum,
-            'processed' => $totalProcessedSum,
-            'pending' => $totalPendingSum,
-        ];
-
-        return [$creatorStats, $creatorSummaryTotals];
     }
 
     /**
@@ -2366,102 +2037,40 @@ class PetitionController extends Controller
     }
 
     /**
-     * Get eligible petition creators with formatted display names based on origin and clearance.
-     *
-     * @param array<int> $inwardSeatIds
-     * @param string $origin
-     * @param User|null $user
-     * @return \Illuminate\Database\Eloquent\Collection<int, User>
+     * Detach a linked petition from its original petition and restore its prior workflow state
+     * unless it is a cross-section link.
      */
-    private function getEligibleCreators(array $inwardSeatIds, string $origin = 'inward', ?User $user = null): EloquentCollection
-    {
-        $query = User::query()->with(['seatUsers.seat.roles', 'roles']);
+    private function unlinkPetitionRecord(
+        Petition $petition,
+        User $user,
+        ?int $currentSeatId = null,
+        ?Petition $originalPetition = null
+    ): void {
+        $original = $originalPetition ?? $petition->originalPetition;
+        $isCrossSection = $original && ($petition->isTSection() !== $original->isTSection());
+        $actorId = $user->user_id ?? $user->id;
 
-        if ($origin === 'direct') {
-            $query->where(function ($q) use ($inwardSeatIds) {
-                $q->whereHas('petitions', function ($pq) {
-                    $pq->whereNot(fn($sub) => $sub->originatedFromInward());
-                })->orWhereHas('seatUsers', function ($su) use ($inwardSeatIds) {
-                    $su->where('is_active', true)
-                       ->whereNotIn('seat_id', $inwardSeatIds);
-                });
-            });
-        } elseif ($origin === 'all') {
-            $query->where(function ($q) use ($inwardSeatIds) {
-                $q->whereHas('petitions')
-                  ->orWhereHas('roles', fn($r) => $r->whereIn('name', ['inward', 'Inward', 'cpsp', 'CPSP', 'T Section', 't section']))
-                  ->orWhereHas('seatUsers', fn($su) => $su->where('is_active', true));
-            });
-        } else {
-            // Default: 'inward'
-            $query->where(function ($q) use ($inwardSeatIds) {
-                $q->whereHas('roles', fn($r) => $r->whereIn('name', ['inward', 'Inward']))
-                  ->orWhereHas('seatUsers', function ($su) use ($inwardSeatIds) {
-                      $su->where('is_active', true)
-                         ->where(function ($sQuery) use ($inwardSeatIds) {
-                             $sQuery->whereIn('seat_id', $inwardSeatIds)
-                                    ->orWhereHas('seat', function ($s) {
-                                        $s->where('seat_name', 'like', '%Inward%');
-                                    });
-                         });
-                  })
-                  ->orWhereHas('petitions', function ($pq) {
-                      $pq->originatedFromInward();
-                  });
-            });
+        if ($isCrossSection) {
+            $petition->update([
+                'linked_petition_id' => null,
+                'updated_by_user_id' => $actorId,
+                'updated_by_seat_id' => $currentSeatId,
+            ]);
+            return;
         }
 
-        // Exclude seats that should never appear as operational creator entries (Director, Superintendent, SS)
-        $query->whereDoesntHave('seatUsers', function ($su) {
-            $su->where('is_active', true)
-               ->whereHas('seat', function ($s) {
-                   $s->where(function ($sq) {
-                       $sq->where('seat_name', 'like', '%Director%')
-                          ->orWhere('seat_name', 'like', 'SS %')
-                          ->orWhere('seat_name', 'like', '%SS CPSP%')
-                          ->orWhere('seat_name', 'like', '%Superintendent%');
-                   });
-               });
-        });
+        $wasProcessedBeforeLinking = $petition->previous_status && $petition->previous_status !== Petition::STATUS_RECEIVED;
 
-        // If user cannot access T-Section, exclude T-Section users
-        $canAccessTSection = $user && ($user->canAccessTSection() || $user->hasRole(['Developer', 'developer', 'super admin', 'Super Admin']));
-        if (!$canAccessTSection) {
-            $query->whereDoesntHave('seatUsers', function ($su) {
-                $su->where('is_active', true)
-                   ->whereHas('seat', function ($s) {
-                       $s->where(function ($sq) {
-                           $sq->where('seat_name', 'like', '%T-%')
-                              ->orWhere('seat_name', 'like', 'T1%')
-                              ->orWhere('seat_name', 'like', 'T2%')
-                              ->orWhere('seat_name', 'like', 'T3%')
-                              ->orWhere('seat_name', 'like', '%T Section%')
-                              ->orWhere('seat_name', 'like', '%T-Section%');
-                       });
-                   });
-            });
-        }
-
-        $creators = $query->orderBy('name')->get();
-
-        foreach ($creators as $creator) {
-            $activeSeat = $creator->seatUsers
-                ->where('is_active', true)
-                ->first(fn($su) => $su->seat !== null)?->seat;
-
-            if ($activeSeat) {
-                $rawSeatName = strtoupper(trim($activeSeat->seat_name));
-                $designation = preg_replace('/^(INWARD)\s*(\d+)$/i', '$1 $2', $rawSeatName);
-            } else {
-                $petitionSeat = Petition::where('user_id', $creator->user_id)
-                    ->with('createdBySeat')
-                    ->first()?->createdBySeat;
-                $designation = $petitionSeat ? strtoupper(trim($petitionSeat->seat_name)) : ($origin === 'inward' ? 'INWARD' : 'Staff');
-            }
-
-            $creator->inward_display_name = "{$creator->name} ({$designation})";
-        }
-
-        return $creators;
+        $petition->update([
+            'linked_petition_id' => null,
+            'status' => $petition->previous_status ?: Petition::STATUS_RECEIVED,
+            'previous_status' => null,
+            'is_cpsp_processed' => (bool) $wasProcessedBeforeLinking,
+            'processed_at' => $wasProcessedBeforeLinking ? $petition->processed_at : null,
+            'processed_by_user_id' => $wasProcessedBeforeLinking ? $petition->processed_by_user_id : null,
+            'processed_by_seat_id' => $wasProcessedBeforeLinking ? $petition->processed_by_seat_id : null,
+            'updated_by_user_id' => $actorId,
+            'updated_by_seat_id' => $currentSeatId,
+        ]);
     }
 }

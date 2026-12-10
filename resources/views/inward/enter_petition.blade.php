@@ -1308,8 +1308,16 @@
     </div>
 
     <!-- Delete Returned Petition Confirmation Modal -->
-    <div x-data="{ open: false, petitionId: null, receiptNo: '', returnReason: '', deletionReason: '' }"
-        @open-delete-modal.window="open = true; petitionId = $event.detail.id; receiptNo = $event.detail.receipt; returnReason = $event.detail.reason || ''; deletionReason = ''; $nextTick(() => { if (window.lucide) { lucide.createIcons(); } });"
+    @php
+        $canUnlinkOnDelete = $currentUser && (
+            $currentUser->canAccess('access admin dashboard')
+            || $currentUser->hasRole(['super admin', 'Super Admin', 'developer', 'Developer', 'admin', 'Admin'])
+            || $currentUser->canAccess('link petitions')
+            || $currentUser->canLinkRelatedPetitions()
+        );
+    @endphp
+    <div x-data="{ open: false, petitionId: null, receiptNo: '', returnReason: '', deletionReason: '', isLinked: false, linkedSummary: '', unlinkUrl: '', unlinkAndDelete: false }"
+        @open-delete-modal.window="open = true; petitionId = $event.detail.id; receiptNo = $event.detail.receipt; returnReason = $event.detail.reason || ''; deletionReason = ''; isLinked = Boolean($event.detail.isLinked); linkedSummary = $event.detail.linkedSummary || ''; unlinkUrl = $event.detail.unlinkUrl || ''; unlinkAndDelete = false; $nextTick(() => { if (window.lucide) { lucide.createIcons(); } });"
         class="relative z-[100]" aria-labelledby="delete-modal-title" role="dialog" aria-modal="true" x-cloak x-show="open">
         <div class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm transition-opacity" x-show="open"
             x-transition:enter="ease-out duration-300" x-transition:enter-start="opacity-0"
@@ -1368,6 +1376,41 @@
                                 </div>
                             </div>
 
+                            <!-- Linked Petition Warning -->
+                            <div x-show="isLinked"
+                                class="rounded-2xl bg-amber-50 border border-amber-200 p-4 space-y-2.5">
+                                <div class="flex items-start gap-2.5">
+                                    <i data-lucide="link-2" class="w-4 h-4 text-amber-600 shrink-0 mt-0.5"></i>
+                                    <div class="space-y-1">
+                                        <p class="text-xs font-extrabold text-amber-900 uppercase tracking-wider">
+                                            Linked Duplicate Detected
+                                        </p>
+                                        <p class="text-xs text-amber-900 font-semibold leading-relaxed" x-text="linkedSummary"></p>
+                                    </div>
+                                </div>
+                                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                    <a x-show="unlinkUrl" :href="unlinkUrl" target="_blank"
+                                        class="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-700 hover:text-indigo-900 underline">
+                                        <span>Open Petition to Unlink</span>
+                                        <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
+                                    </a>
+                                    @if(!$canUnlinkOnDelete)
+                                        <span class="text-[11px] font-semibold text-amber-800">
+                                            Please unlink the linked reference(s) first (or contact Admin).
+                                        </span>
+                                    @endif
+                                </div>
+                                @if($canUnlinkOnDelete)
+                                    <label class="flex items-start gap-2.5 pt-2 border-t border-amber-200/80 cursor-pointer">
+                                        <input type="checkbox" name="unlink_and_delete" value="1" x-model="unlinkAndDelete"
+                                            class="mt-0.5 rounded border-amber-400 text-rose-600 focus:ring-rose-500">
+                                        <span class="text-xs font-bold text-amber-950">
+                                            Unlink all linked references and permanently delete this petition
+                                        </span>
+                                    </label>
+                                @endif
+                            </div>
+
                             <!-- Permanent Deletion Warning -->
                             <div class="rounded-xl bg-rose-50 border border-rose-200 p-3.5 flex items-start gap-3">
                                 <i data-lucide="alert-octagon" class="w-5 h-5 text-rose-600 shrink-0 mt-0.5"></i>
@@ -1398,7 +1441,7 @@
                                 class="w-full sm:w-auto px-6 py-2.5 text-sm font-bold text-slate-600 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 hover:text-slate-700 transition-all focus:ring-4 focus:ring-slate-100 outline-none">
                                 Cancel
                             </button>
-                            <button type="submit" :disabled="!deletionReason.trim()"
+                            <button type="submit" :disabled="!deletionReason.trim() || (isLinked && !unlinkAndDelete)"
                                 class="w-full sm:w-auto px-7 py-2.5 text-sm font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl shadow-lg shadow-rose-600/20 transition-all flex items-center justify-center gap-2 focus:ring-4 focus:ring-rose-500/20 outline-none hover:-translate-y-0.5 active:translate-y-0">
                                 <i data-lucide="trash-2" class="w-4 h-4"></i>
                                 <span>Permanently Delete</span>

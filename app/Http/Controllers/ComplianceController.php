@@ -32,9 +32,8 @@ class ComplianceController extends Controller
         $unitId = $request->input('unit_id');
         $filterDecision = $request->input('filter_decision');
 
-        // Get final decisions that are PE, VC, VE, CV, SC but have no compliance record yet
-        $pendingQuery = Decision::whereIn('final_decision', ['PE', 'VC', 'VE', 'CV', 'CS', 'SC'])
-            ->whereHas('petition', fn($pq) => $pq->excludeTSectionIfNotAuthorized(Auth::user())->whereNull('linked_petition_id'))
+        // Get the latest non-deleted final decisions that are PE, VC, VE, CV, CS, SC and have no compliance record yet
+        $pendingQuery = $this->complianceEligibleDecisionsQuery()
             ->whereDoesntHave('petition.compliance')
             ->with(['petition', 'decidedBySeat']);
 
@@ -58,9 +57,8 @@ class ComplianceController extends Controller
         // Clone for counts before pagination and filter_decision
         $basePendingQuery = clone $pendingQuery;
             
-        // Get final decisions that are PE, VC, VE, CV, SC AND have a compliance record
-        $compliedQuery = Decision::whereIn('final_decision', ['PE', 'VC', 'VE', 'CV', 'CS', 'SC'])
-            ->whereHas('petition', fn($pq) => $pq->excludeTSectionIfNotAuthorized(Auth::user())->whereNull('linked_petition_id'))
+        // Get the latest non-deleted final decisions that are PE, VC, VE, CV, CS, SC AND have a compliance record
+        $compliedQuery = $this->complianceEligibleDecisionsQuery()
             ->whereHas('petition.compliance')
             ->with(['petition.compliance.createdBy.seatUsers.seat', 'decidedBySeat']);
 
@@ -134,8 +132,7 @@ class ComplianceController extends Controller
         $dateFrom = $request->input('date_from');
         $dateTo = $request->input('date_to');
 
-        $query = Decision::whereIn('final_decision', ['PE', 'VC', 'VE', 'CV', 'CS', 'SC'])
-            ->whereHas('petition', fn($pq) => $pq->excludeTSectionIfNotAuthorized(Auth::user())->whereNull('linked_petition_id'));
+        $query = $this->complianceEligibleDecisionsQuery();
 
         if ($dateFrom) {
             $query->whereDate('decision_date', '>=', $dateFrom);
@@ -188,8 +185,7 @@ class ComplianceController extends Controller
         $dateFrom = $request->input('date_from');
         $dateTo = $request->input('date_to');
 
-        $query = Decision::whereIn('final_decision', ['PE', 'VC', 'VE', 'CV', 'CS', 'SC'])
-            ->whereHas('petition', fn($pq) => $pq->excludeTSectionIfNotAuthorized(Auth::user())->whereNull('linked_petition_id'));
+        $query = $this->complianceEligibleDecisionsQuery();
 
         if ($dateFrom) {
             $query->whereDate('decision_date', '>=', $dateFrom);
@@ -249,8 +245,7 @@ class ComplianceController extends Controller
         $dateFrom = $request->input('date_from');
         $dateTo = $request->input('date_to');
 
-        $query = Decision::whereIn('final_decision', ['PE', 'VC', 'VE', 'CV', 'CS', 'SC'])
-            ->has('petition')
+        $query = $this->complianceEligibleDecisionsQuery()
             ->with(['petition.compliance.unit', 'decidedBySeat']);
 
         if ($dateFrom) {
@@ -323,5 +318,16 @@ class ComplianceController extends Controller
             DB::rollBack();
             return back()->with('error', SafeExceptionHandler::handle($e, 'Failed to update compliance details.'))->withInput();
         }
+    }
+
+    /**
+     * Build the base query for compliance-eligible final decisions, restricted to
+     * each petition's latest non-deleted decision so petitions are never double-counted.
+     */
+    private function complianceEligibleDecisionsQuery()
+    {
+        return Decision::whereIn('final_decision', ['PE', 'VC', 'VE', 'CV', 'CS', 'SC'])
+            ->whereRaw('decisions.decision_id = (SELECT MAX(d2.decision_id) FROM decisions d2 WHERE d2.petition_id = decisions.petition_id AND d2.deleted_at IS NULL)')
+            ->whereHas('petition', fn($pq) => $pq->excludeTSectionIfNotAuthorized(Auth::user())->activeForCounts());
     }
 }

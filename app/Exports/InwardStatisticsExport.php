@@ -19,6 +19,7 @@ class InwardStatisticsExport implements FromArray, WithHeadings, WithStyles, Sho
     protected $creatorLabel;
     protected $origin;
     protected $originLabel;
+    protected bool $isPendencyRoute;
 
     public function __construct(
         array $seatStats, 
@@ -29,7 +30,8 @@ class InwardStatisticsExport implements FromArray, WithHeadings, WithStyles, Sho
         string $section = 'all', 
         string $creatorLabel = 'All Creators',
         string $origin = 'inward',
-        string $originLabel = 'Inward Registered'
+        string $originLabel = 'Inward Registered',
+        bool $isPendencyRoute = false
     ) {
         $this->seatStats = $seatStats;
         $this->summaryTotals = $summaryTotals;
@@ -40,6 +42,7 @@ class InwardStatisticsExport implements FromArray, WithHeadings, WithStyles, Sho
         $this->creatorLabel = $creatorLabel;
         $this->origin = $origin;
         $this->originLabel = $originLabel;
+        $this->isPendencyRoute = $isPendencyRoute;
     }
 
     public function array(): array
@@ -59,12 +62,13 @@ class InwardStatisticsExport implements FromArray, WithHeadings, WithStyles, Sho
                 $row[] = $stat['processed'];
                 $row[] = $stat['pending'];
             }
+            $row[] = $stat['duplicates'] ?? 0;
 
             $rows[] = $row;
         }
         
         // Empty row before summary
-        $emptyRow = array_fill(0, $this->canViewProcessed ? 6 : 4, '');
+        $emptyRow = array_fill(0, $this->canViewProcessed ? 7 : 5, '');
         $rows[] = $emptyRow;
 
         // Summary Row
@@ -79,6 +83,7 @@ class InwardStatisticsExport implements FromArray, WithHeadings, WithStyles, Sho
             $summaryRow[] = $this->summaryTotals['processed'];
             $summaryRow[] = $this->summaryTotals['pending'];
         }
+        $summaryRow[] = $this->summaryTotals['duplicates'] ?? 0;
 
         $rows[] = $summaryRow;
 
@@ -98,7 +103,13 @@ class InwardStatisticsExport implements FromArray, WithHeadings, WithStyles, Sho
             $period .= 'All Time';
         }
 
-        $title = 'Inward CPSP Seats - Petition Statistics Data Sheet';
+        $sectionTitle = match ($this->section) {
+            'all' => 'All Seats',
+            't_section' => 'T-Section Seats',
+            default => 'CPSP Seats',
+        };
+        $reportType = $this->isPendencyRoute ? 'Petition Pendency Data Sheet' : 'Petition Statistics Data Sheet';
+        $title = "{$sectionTitle} - {$reportType}";
         $totalHeader = match ($this->origin) {
             'direct' => 'Total Direct',
             'all' => 'Total Petitions',
@@ -121,6 +132,7 @@ class InwardStatisticsExport implements FromArray, WithHeadings, WithStyles, Sho
             $headings[3][] = 'Processed';
             $headings[3][] = 'Pending';
         }
+        $headings[3][] = 'Duplicates';
 
         return $headings;
     }
@@ -128,7 +140,7 @@ class InwardStatisticsExport implements FromArray, WithHeadings, WithStyles, Sho
     public function styles(Worksheet $sheet): array
     {
         $lastRow = count($this->seatStats) + 6; // 4 heading rows + data + empty row + summary
-        $lastCol = $this->canViewProcessed ? 'F' : 'D';
+        $lastCol = $this->canViewProcessed ? 'G' : 'E';
         
         // Merge title rows so it doesn't break AutoSize on Column A
         $sheet->mergeCells("A1:{$lastCol}1");

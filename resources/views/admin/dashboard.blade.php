@@ -7,34 +7,18 @@
         $fromDate = request('from_date', now()->subDays(6)->format('Y-m-d'));
         $toDate = request('to_date', now()->format('Y-m-d'));
 
-        // Basic metrics filtered by date range
+        // Basic metrics using Single Source of Truth
         $totalUsers = \App\Models\User::countUser(); // Lifetime total as per agreement
 
-        $totalPetitions = \App\Models\Petition::whereNull('linked_petition_id')->count();
+        $metrics = app(\App\Services\PetitionStatisticsService::class)
+            ->getDashboardMetrics(\App\Models\Petition::query());
 
-        $processed = \App\Models\Petition::whereNull('linked_petition_id')
-            ->where('is_cpsp_processed', true)
-            ->count();
-
-        $unprocessed = \App\Models\Petition::whereNull('linked_petition_id')
-            ->where('is_cpsp_processed', false)
-            ->where('is_returned_to_inward', false)
-            ->count();
-
-        $vrReports = \App\Models\Petition::whereNull('linked_petition_id')
-            ->where('is_returned_to_inward', false)
-            ->where('status', 'VR_Received')
-            ->count();
-
-        $forwarded = \App\Models\Petition::whereNull('linked_petition_id')
-            ->where('is_returned_to_inward', false)
-            ->where('status', 'Forwarded')
-            ->count();
-
-        $decisions = \App\Models\Petition::whereNull('linked_petition_id')
-            ->where('is_returned_to_inward', false)
-            ->whereIn('status', [\App\Models\Petition::STATUS_SENT_TO_GOVT, \App\Models\Petition::STATUS_SENT_TO_SPC, \App\Models\Petition::STATUS_INTERNAL_VIGILANCE, \App\Models\Petition::STATUS_CLOSED])
-            ->count();
+        $totalPetitions = $metrics['total_petitions'];
+        $processed = $metrics['processed'];
+        $unprocessed = $metrics['unprocessed'];
+        $vrReports = $metrics['vr_reports'];
+        $forwarded = $metrics['forwarded'];
+        $decisions = $metrics['decisions'];
 
         // Vacant Seats mapping
         $vacantSeats = \App\Models\Seat::whereDoesntHave('seatUsers', function ($q) {
@@ -56,8 +40,7 @@
             ->withCount([
                 'petitionsReceived' => function ($q) use ($fromDate, $toDate) {
                     $q->where('is_cpsp_processed', true)
-                      ->where('is_returned_to_inward', false)
-                      ->whereBetween('date_of_petition_received', [$fromDate, $toDate]);
+                      ->applyDateRange($fromDate, $toDate);
                 }
             ])
             ->get();
@@ -67,9 +50,9 @@
         $chartSeatLabels = json_encode($seatStats->pluck('seat_name')->toArray());
         $chartSeatData = json_encode($seatStats->pluck('petitions_received_count')->toArray());
 
-        // Chart Data: Petition Status Distribution (Filtered) - only processed petitions
-        $statusStats = \App\Models\Petition::whereBetween('date_of_petition_received', [$fromDate, $toDate])
-            ->whereNull('linked_petition_id')
+        // Chart Data: Petition Status Distribution (Filtered) - only processed active petitions
+        $statusStats = \App\Models\Petition::activeForCounts()
+            ->applyDateRange($fromDate, $toDate)
             ->where('is_cpsp_processed', true)
             ->groupBy('status')
             ->get(['status', \Illuminate\Support\Facades\DB::raw('count(*) as count')])
@@ -253,7 +236,9 @@
                             <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
                                 <i data-lucide="bar-chart-3" class="w-5 h-5 text-indigo-500"></i> Seat Distribution
                             </h2>
-                            <p class="text-xs text-slate-500 mt-0.5">Processed Petitions Across Active Seats</p>
+                            <p class="text-xs text-slate-500 mt-0.5">
+                                Processed Petitions Across Active Seats ({{ \Carbon\Carbon::parse($fromDate)->format('d M Y') }} – {{ \Carbon\Carbon::parse($toDate)->format('d M Y') }})
+                            </p>
                         </div>
 
                         <div data-date-container class="flex flex-col items-end">
@@ -297,7 +282,9 @@
                             <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
                                 <i data-lucide="pie-chart" class="w-5 h-5 text-purple-500"></i> Petition Status
                             </h2>
-                            <p class="text-xs text-slate-500 mt-0.5">Overall status distribution</p>
+                            <p class="text-xs text-slate-500 mt-0.5">
+                                Overall status distribution ({{ \Carbon\Carbon::parse($fromDate)->format('d M Y') }} – {{ \Carbon\Carbon::parse($toDate)->format('d M Y') }})
+                            </p>
                         </div>
                     </div>
                     <div class="relative h-[300px] w-full flex items-center justify-center z-10">

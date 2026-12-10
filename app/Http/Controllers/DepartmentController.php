@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Http\Controllers\Concerns\ValidatesDateRange;
 use App\Models\Department;
+use App\Models\Petition;
 use App\Models\Seat;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
@@ -58,157 +59,33 @@ class DepartmentController extends Controller
             'Unauthorized access to Department-wise Report.'
         );
 
-        $this->validateDateRange($request, 'date_from', 'date_to');
-
-        $search = $request->input('search');
-        $date_from = $request->input('date_from');
-        $date_to = $request->input('date_to');
-
-        // Check clearance for CPSP and T-Section access
-        $canCpsp = $user->canAccessCpspSection();
-        $canViewTSection = $user->canAccessTSectionInReports()
-            || $user->canAccessTSectionDiagnostics()
-            || $user->canAccessTSectionPending()
-            || $user->canAccessTSection();
-
-        if (!$canCpsp && !$canViewTSection) {
-            abort(403, 'Unauthorized. Section access permission required.');
-        }
-
-        $availableSections = [];
-        if ($canCpsp && $canViewTSection) {
-            $availableSections = [
-                'all' => 'All Sections',
-                'cpsp' => 'CPSP',
-                't_section' => 'T-Section',
-            ];
-        } elseif ($canCpsp) {
-            $availableSections = [
-                'cpsp' => 'CPSP',
-            ];
-        } else {
-            $availableSections = [
-                't_section' => 'T-Section',
-            ];
-        }
-
-        $rawSection = $request->input('section');
-        if (!$canViewTSection && $rawSection === 't_section') {
-            abort(403, 'Unauthorized. Special clearance required to access T-Section analysis.');
-        }
-        if (!$canCpsp && $rawSection === 'cpsp') {
-            abort(403, 'Unauthorized. CPSP section clearance required.');
-        }
-
-        $defaultSection = ($canCpsp && $canViewTSection) 
-            ? 'all' 
-            : ($canCpsp ? 'cpsp' : 't_section');
-
-        $section = $rawSection;
-        if (!$section || !array_key_exists($section, $availableSections)) {
-            $section = $defaultSection;
-        }
-
-        $tSeatIds = Seat::getTSectionSeatIds();
-
-        $query = \Illuminate\Support\Facades\DB::table('department_lists')
-            ->select(
-                'department_lists.id as department_id',
-                'department_lists.department_name',
-                \Illuminate\Support\Facades\DB::raw('COUNT(DISTINCT petitions.petition_id) as total_petitions')
-            )
-            ->join('addresses', 'department_lists.id', '=', 'addresses.department_id')
-            ->join('petitions', 'addresses.petition_id', '=', 'petitions.petition_id')
-            ->where('addresses.person_type', 'Accused')
-            ->whereNull('petitions.deleted_at')
-            ->whereNull('petitions.linked_petition_id')
-            ->where('petitions.is_returned_to_inward', false)
-            ->whereNull('addresses.deleted_at')
-            ->whereNull('department_lists.deleted_at')
-            ->when($search, function ($q) use ($search) {
-                $q->where('department_lists.department_name', 'like', "%{$search}%");
-            })
-            ->when($date_from, function ($q) use ($date_from) {
-                $q->whereDate('petitions.date_of_petition_received', '>=', $date_from);
-            })
-            ->when($date_to, function ($q) use ($date_to) {
-                $q->whereDate('petitions.date_of_petition_received', '<=', $date_to);
-            });
-
-        // Apply Section filter
-        if ($section === 't_section' && $canViewTSection) {
-            $query->where(function ($q) use ($tSeatIds) {
-                if (!empty($tSeatIds)) {
-                    $q->whereIn('petitions.seat_id', $tSeatIds);
-                }
-                $q->orWhereExists(function ($sub) {
-                    $sub->select(\Illuminate\Support\Facades\DB::raw(1))
-                        ->from('seats')
-                        ->whereColumn('seats.seat_id', 'petitions.seat_id')
-                        ->where(function ($sq) {
-                            $sq->where('seats.seat_name', 'like', '%T Section%')
-                               ->orWhere('seats.seat_name', 'like', '%T-Section%')
-                               ->orWhere('seats.seat_name', 'like', 'T-%')
-                               ->orWhere('seats.seat_name', 'like', 'T1%')
-                               ->orWhere('seats.seat_name', 'like', 'T2%')
-                               ->orWhere('seats.seat_name', 'like', 'T3%');
-                        });
-                });
-            });
-        } elseif ($section === 'cpsp' || !$canViewTSection) {
-            if (!empty($tSeatIds)) {
-                $query->where(function ($q) use ($tSeatIds) {
-                    $q->whereNotIn('petitions.seat_id', $tSeatIds)
-                      ->orWhereNull('petitions.seat_id');
-                });
-            }
-            $query->whereNotExists(function ($sub) {
-                $sub->select(\Illuminate\Support\Facades\DB::raw(1))
-                    ->from('seats')
-                    ->whereColumn('seats.seat_id', 'petitions.seat_id')
-                    ->where(function ($sq) {
-                        $sq->where('seats.seat_name', 'like', '%T Section%')
-                           ->orWhere('seats.seat_name', 'like', '%T-Section%')
-                           ->orWhere('seats.seat_name', 'like', 'T-%')
-                           ->orWhere('seats.seat_name', 'like', 'T1%')
-                           ->orWhere('seats.seat_name', 'like', 'T2%')
-                           ->orWhere('seats.seat_name', 'like', 'T3%');
-                    });
-            });
-        }
-
-        // CPSP Data Access Scoping:
-        // Operational CPSP users view only the data they are authorized to access (their assigned seat / own creations).
-        $currentSeatUser = $user->currentSeatUser();
-        $currentSeat = $currentSeatUser?->seat;
-        $isCpspUser = $user->hasRole(['cpsp', 'CPSP']) || ($currentSeat && ($currentSeat->hasRole(['cpsp', 'CPSP']) || str_contains(strtolower($currentSeat->seat_name), 'cpsp')));
-        $hasGlobalAccess = $user->hasRole(['super admin', 'Super Admin', 'developer', 'Developer', 'admin', 'Admin']) 
-            || $user->canAccess('view all petitions') 
-            || $user->canAccess('access admin dashboard');
-
-        if ($isCpspUser && !$hasGlobalAccess && ($section === 'cpsp' || !$canViewTSection)) {
-            $query->where(function ($q) use ($user, $currentSeat) {
-                if ($currentSeat) {
-                    $q->where('petitions.seat_id', $currentSeat->seat_id)
-                      ->orWhere('petitions.user_id', $user->user_id);
-                } else {
-                    $q->where('petitions.user_id', $user->user_id);
-                }
-            });
-        }
-
-        $query->groupBy('department_lists.id', 'department_lists.department_name')
-            ->orderBy('total_petitions', 'desc');
+        $filters = $this->resolveDepartmentFilters($request, 'access');
+        ['query' => $query, 'unassigned_dept_count' => $unassigned_dept_count] = $this->buildDepartmentQueries($filters);
 
         $all_data = (clone $query)->get();
         $total_sum = (int) $all_data->sum('total_petitions');
         $analysis = $query->paginate(10)->withQueryString();
 
+        $viewData = [
+            'analysis' => $analysis,
+            'search' => $filters['search'],
+            'date_from' => $filters['date_from'],
+            'date_to' => $filters['date_to'],
+            'section' => $filters['section'],
+            'processing_scope' => $filters['processing_scope'],
+            'canCpsp' => $filters['canCpsp'],
+            'canViewTSection' => $filters['canViewTSection'],
+            'defaultSection' => $filters['defaultSection'],
+            'availableSections' => $filters['availableSections'],
+            'total_sum' => $total_sum,
+            'unassigned_dept_count' => $unassigned_dept_count,
+        ];
+
         if ($request->ajax()) {
-            return view('admin.departments.partials.table', compact('analysis', 'search', 'date_from', 'date_to', 'section', 'canCpsp', 'canViewTSection', 'defaultSection', 'availableSections', 'total_sum'))->render();
+            return view('admin.departments.partials.table', $viewData)->render();
         }
 
-        return view('admin.analytics.departments', compact('analysis', 'search', 'date_from', 'date_to', 'section', 'canCpsp', 'canViewTSection', 'defaultSection', 'availableSections', 'total_sum'));
+        return view('admin.analytics.departments', $viewData);
     }
 
     public function exportAnalysis(Request $request)
@@ -221,148 +98,16 @@ class DepartmentController extends Controller
             'Unauthorized to export department analysis.'
         );
 
-        $this->validateDateRange($request, 'date_from', 'date_to');
-
-        $search = $request->input('search');
-        $date_from = $request->input('date_from');
-        $date_to = $request->input('date_to');
-
-        // Check clearance for CPSP and T-Section access
-        $canCpsp = $user->canAccessCpspSection();
-        $canViewTSection = $user->canAccessTSectionInReports()
-            || $user->canAccessTSectionDiagnostics()
-            || $user->canAccessTSectionPending()
-            || $user->canAccessTSection();
-
-        if (!$canCpsp && !$canViewTSection) {
-            abort(403, 'Unauthorized. Section access permission required.');
-        }
-
-        $availableSections = [];
-        if ($canCpsp && $canViewTSection) {
-            $availableSections = [
-                'all' => 'All Sections',
-                'cpsp' => 'CPSP',
-                't_section' => 'T-Section',
-            ];
-        } elseif ($canCpsp) {
-            $availableSections = [
-                'cpsp' => 'CPSP',
-            ];
-        } else {
-            $availableSections = [
-                't_section' => 'T-Section',
-            ];
-        }
-
-        $rawSection = $request->input('section');
-        if (!$canViewTSection && $rawSection === 't_section') {
-            abort(403, 'Unauthorized. Special clearance required to export T-Section analysis.');
-        }
-        if (!$canCpsp && $rawSection === 'cpsp') {
-            abort(403, 'Unauthorized. CPSP section clearance required.');
-        }
-
-        $defaultSection = ($canCpsp && $canViewTSection) 
-            ? 'all' 
-            : ($canCpsp ? 'cpsp' : 't_section');
-
-        $section = $rawSection;
-        if (!$section || !array_key_exists($section, $availableSections)) {
-            $section = $defaultSection;
-        }
-
-        $tSeatIds = Seat::getTSectionSeatIds();
-
-        $query = \Illuminate\Support\Facades\DB::table('department_lists')
-            ->select(
-                'department_lists.id as department_id',
-                'department_lists.department_name',
-                \Illuminate\Support\Facades\DB::raw('COUNT(DISTINCT petitions.petition_id) as total_petitions')
-            )
-            ->join('addresses', 'department_lists.id', '=', 'addresses.department_id')
-            ->join('petitions', 'addresses.petition_id', '=', 'petitions.petition_id')
-            ->where('addresses.person_type', 'Accused')
-            ->whereNull('petitions.deleted_at')
-            ->whereNull('petitions.linked_petition_id')
-            ->where('petitions.is_returned_to_inward', false)
-            ->whereNull('addresses.deleted_at')
-            ->whereNull('department_lists.deleted_at')
-            ->when($search, function ($q) use ($search) {
-                $q->where('department_lists.department_name', 'like', "%{$search}%");
-            })
-            ->when($date_from, function ($q) use ($date_from) {
-                $q->whereDate('petitions.date_of_petition_received', '>=', $date_from);
-            })
-            ->when($date_to, function ($q) use ($date_to) {
-                $q->whereDate('petitions.date_of_petition_received', '<=', $date_to);
-            });
-
-        // Apply Section filter
-        if ($section === 't_section' && $canViewTSection) {
-            $query->where(function ($q) use ($tSeatIds) {
-                if (!empty($tSeatIds)) {
-                    $q->whereIn('petitions.seat_id', $tSeatIds);
-                }
-                $q->orWhereExists(function ($sub) {
-                    $sub->select(\Illuminate\Support\Facades\DB::raw(1))
-                        ->from('seats')
-                        ->whereColumn('seats.seat_id', 'petitions.seat_id')
-                        ->where(function ($sq) {
-                            $sq->where('seats.seat_name', 'like', '%T Section%')
-                               ->orWhere('seats.seat_name', 'like', '%T-Section%')
-                               ->orWhere('seats.seat_name', 'like', 'T-%')
-                               ->orWhere('seats.seat_name', 'like', 'T1%')
-                               ->orWhere('seats.seat_name', 'like', 'T2%')
-                               ->orWhere('seats.seat_name', 'like', 'T3%');
-                        });
-                });
-            });
-        } elseif ($section === 'cpsp' || !$canViewTSection) {
-            if (!empty($tSeatIds)) {
-                $query->where(function ($q) use ($tSeatIds) {
-                    $q->whereNotIn('petitions.seat_id', $tSeatIds)
-                      ->orWhereNull('petitions.seat_id');
-                });
-            }
-            $query->whereNotExists(function ($sub) {
-                $sub->select(\Illuminate\Support\Facades\DB::raw(1))
-                    ->from('seats')
-                    ->whereColumn('seats.seat_id', 'petitions.seat_id')
-                    ->where(function ($sq) {
-                        $sq->where('seats.seat_name', 'like', '%T Section%')
-                           ->orWhere('seats.seat_name', 'like', '%T-Section%')
-                           ->orWhere('seats.seat_name', 'like', 'T-%')
-                           ->orWhere('seats.seat_name', 'like', 'T1%')
-                           ->orWhere('seats.seat_name', 'like', 'T2%')
-                           ->orWhere('seats.seat_name', 'like', 'T3%');
-                    });
-            });
-        }
-
-        // CPSP Data Access Scoping
-        $currentSeatUser = $user->currentSeatUser();
-        $currentSeat = $currentSeatUser?->seat;
-        $isCpspUser = $user->hasRole(['cpsp', 'CPSP']) || ($currentSeat && ($currentSeat->hasRole(['cpsp', 'CPSP']) || str_contains(strtolower($currentSeat->seat_name), 'cpsp')));
-        $hasGlobalAccess = $user->hasRole(['super admin', 'Super Admin', 'developer', 'Developer', 'admin', 'Admin']) 
-            || $user->canAccess('view all petitions') 
-            || $user->canAccess('access admin dashboard');
-
-        if ($isCpspUser && !$hasGlobalAccess && ($section === 'cpsp' || !$canViewTSection)) {
-            $query->where(function ($q) use ($user, $currentSeat) {
-                if ($currentSeat) {
-                    $q->where('petitions.seat_id', $currentSeat->seat_id)
-                      ->orWhere('petitions.user_id', $user->user_id);
-                } else {
-                    $q->where('petitions.user_id', $user->user_id);
-                }
-            });
-        }
-
-        $query->groupBy('department_lists.id', 'department_lists.department_name')
-            ->orderBy('total_petitions', 'desc');
+        $filters = $this->resolveDepartmentFilters($request, 'export');
+        ['query' => $query, 'unassigned_dept_count' => $unassigned_dept_count] = $this->buildDepartmentQueries($filters);
 
         $data = $query->get();
+
+        $date_from = $filters['date_from'];
+        $date_to = $filters['date_to'];
+        $section = $filters['section'];
+        $search = $filters['search'];
+        $processing_scope = $filters['processing_scope'];
 
         $dFrom = $date_from ? date('d/m/Y', strtotime($date_from)) : '';
         $dTo = $date_to ? date('d/m/Y', strtotime($date_to)) : '';
@@ -380,6 +125,12 @@ class DepartmentController extends Controller
         };
         $mainHeading .= $sectionLabel;
 
+        if ($processing_scope === 'processed') {
+            $mainHeading .= ' [Processed Only]';
+        } elseif ($processing_scope === 'pending') {
+            $mainHeading .= ' [Pending Only]';
+        }
+
         if ($search) {
             $mainHeading .= " (Filtered by: $search)";
         }
@@ -393,12 +144,227 @@ class DepartmentController extends Controller
         $filenameDateText = $date_from && $date_to ? "{$date_from}_to_{$date_to}" : ($date_from ? "from_{$date_from}" : ($date_to ? "up_to_{$date_to}" : "all_time"));
         $filename = "department_analysis{$sectionSuffix}_" . $filenameDateText . ".xls";
 
-        $content = view('exports.department_analysis_export', compact('data', 'mainHeading'))->render();
+        $content = view('exports.department_analysis_export', compact('data', 'mainHeading', 'unassigned_dept_count'))->render();
 
         return response($content)
             ->header('Content-Type', 'application/vnd.ms-excel')
             ->header('Content-Disposition', 'attachment; filename="' . $filename . '"')
             ->header('Cache-Control', 'max-age=0');
+    }
+
+    /**
+     * Validate request inputs and resolve section/scope clearance for department analysis.
+     */
+    private function resolveDepartmentFilters(Request $request, string $actionLabel): array
+    {
+        $user = auth()->user();
+        $this->validateDateRange($request, 'date_from', 'date_to');
+
+        $search = $request->input('search');
+        $date_from = $request->input('date_from');
+        $date_to = $request->input('date_to');
+        $processing_scope = $request->input('processing_scope', 'all');
+        if (!in_array($processing_scope, ['all', 'processed', 'pending'], true)) {
+            $processing_scope = 'all';
+        }
+
+        $canCpsp = $user->canAccessCpspSection();
+        $canViewTSection = $user->canAccessTSectionInReports()
+            || $user->canAccessTSectionDiagnostics()
+            || $user->canAccessTSectionPending()
+            || $user->canAccessTSection();
+
+        if (!$canCpsp && !$canViewTSection) {
+            abort(403, 'Unauthorized. Section access permission required.');
+        }
+
+        $availableSections = [];
+        if ($canCpsp && $canViewTSection) {
+            $availableSections = [
+                'all' => 'All Sections',
+                'cpsp' => 'CPSP',
+                't_section' => 'T-Section',
+            ];
+        } elseif ($canCpsp) {
+            $availableSections = ['cpsp' => 'CPSP'];
+        } else {
+            $availableSections = ['t_section' => 'T-Section'];
+        }
+
+        $rawSection = $request->input('section');
+        if (!$canViewTSection && $rawSection === 't_section') {
+            abort(403, "Unauthorized. Special clearance required to {$actionLabel} T-Section analysis.");
+        }
+        if (!$canCpsp && $rawSection === 'cpsp') {
+            abort(403, "Unauthorized. CPSP section clearance required.");
+        }
+
+        $defaultSection = ($canCpsp && $canViewTSection)
+            ? 'all'
+            : ($canCpsp ? 'cpsp' : 't_section');
+
+        $section = $rawSection;
+        if (!$section || !array_key_exists($section, $availableSections)) {
+            $section = $defaultSection;
+        }
+
+        return compact(
+            'user',
+            'search',
+            'date_from',
+            'date_to',
+            'processing_scope',
+            'canCpsp',
+            'canViewTSection',
+            'availableSections',
+            'defaultSection',
+            'section'
+        );
+    }
+
+    /**
+     * Build the departmental aggregation query and matching unassigned-petition count
+     * using shared petition filtering rules.
+     */
+    private function buildDepartmentQueries(array $filters): array
+    {
+        $search = $filters['search'];
+
+        $query = \Illuminate\Support\Facades\DB::table('department_lists')
+            ->select(
+                'department_lists.id as department_id',
+                'department_lists.department_name',
+                \Illuminate\Support\Facades\DB::raw('COUNT(DISTINCT petitions.petition_id) as total_petitions')
+            )
+            ->join('addresses', 'department_lists.id', '=', 'addresses.department_id')
+            ->join('petitions', 'addresses.petition_id', '=', 'petitions.petition_id')
+            ->where('addresses.person_type', 'Accused')
+            ->whereNull('addresses.deleted_at')
+            ->whereNull('department_lists.deleted_at')
+            ->when($search, function ($q) use ($search) {
+                $q->where('department_lists.department_name', 'like', "%{$search}%");
+            });
+
+        $this->applyCommonPetitionFilters($query, $filters);
+
+        $query->groupBy('department_lists.id', 'department_lists.department_name')
+            ->orderBy('total_petitions', 'desc');
+
+        $unassigned_dept_count = 0;
+        if (empty($search)) {
+            $unassignedQuery = \Illuminate\Support\Facades\DB::table('petitions')
+                ->whereNotExists(function ($sub) {
+                    $sub->select(\Illuminate\Support\Facades\DB::raw(1))
+                        ->from('addresses')
+                        ->join('department_lists', 'addresses.department_id', '=', 'department_lists.id')
+                        ->whereColumn('addresses.petition_id', 'petitions.petition_id')
+                        ->where('addresses.person_type', 'Accused')
+                        ->whereNull('addresses.deleted_at')
+                        ->whereNull('department_lists.deleted_at');
+                });
+
+            $this->applyCommonPetitionFilters($unassignedQuery, $filters);
+            $unassigned_dept_count = (int) $unassignedQuery->count('petitions.petition_id');
+        }
+
+        return [
+            'query' => $query,
+            'unassigned_dept_count' => $unassigned_dept_count,
+        ];
+    }
+
+    /**
+     * Apply shared active-petition, date-range, processing-scope, section, and CPSP access filters.
+     */
+    private function applyCommonPetitionFilters($query, array $filters): void
+    {
+        $date_from = $filters['date_from'];
+        $date_to = $filters['date_to'];
+        $processing_scope = $filters['processing_scope'];
+        $section = $filters['section'];
+        $canViewTSection = $filters['canViewTSection'];
+        $user = $filters['user'];
+        $tSeatIds = Seat::getTSectionSeatIds();
+
+        $query->whereNull('petitions.deleted_at')
+            ->where('petitions.status', '!=', Petition::STATUS_DUPLICATE)
+            ->where('petitions.is_returned_to_inward', false)
+            ->when($processing_scope === 'processed', fn($q) => $q->where('petitions.is_cpsp_processed', true))
+            ->when($processing_scope === 'pending', fn($q) => $q->where('petitions.is_cpsp_processed', false))
+            ->when($date_from || $date_to, function ($q) use ($date_from, $date_to) {
+                $q->where(function ($outer) use ($date_from, $date_to) {
+                    $outer->where(function ($sub) use ($date_from, $date_to) {
+                        if ($date_from) $sub->whereDate('petitions.date_of_petition_received', '>=', $date_from);
+                        if ($date_to) $sub->whereDate('petitions.date_of_petition_received', '<=', $date_to);
+                    })->orWhere(function ($sub) use ($date_from, $date_to) {
+                        $sub->whereNull('petitions.date_of_petition_received');
+                        if ($date_from) $sub->whereDate('petitions.created_at', '>=', $date_from);
+                        if ($date_to) $sub->whereDate('petitions.created_at', '<=', $date_to);
+                    })->orWhere(function ($sub) use ($date_from, $date_to) {
+                        if ($date_from) $sub->whereDate('petitions.processed_at', '>=', $date_from);
+                        if ($date_to) $sub->whereDate('petitions.processed_at', '<=', $date_to);
+                    });
+                });
+            });
+
+        if ($section === 't_section' && $canViewTSection) {
+            $query->where(function ($q) use ($tSeatIds) {
+                if (!empty($tSeatIds)) {
+                    $q->whereIn('petitions.seat_id', $tSeatIds);
+                }
+                $q->orWhereExists(function ($sub) {
+                    $sub->select(\Illuminate\Support\Facades\DB::raw(1))
+                        ->from('seats')
+                        ->whereColumn('seats.seat_id', 'petitions.seat_id')
+                        ->where(function ($sq) {
+                            $sq->where('seats.seat_name', 'like', '%T Section%')
+                               ->orWhere('seats.seat_name', 'like', '%T-Section%')
+                               ->orWhere('seats.seat_name', 'like', 'T-%')
+                               ->orWhere('seats.seat_name', 'like', 'T1%')
+                               ->orWhere('seats.seat_name', 'like', 'T2%')
+                               ->orWhere('seats.seat_name', 'like', 'T3%');
+                        });
+                });
+            });
+        } elseif ($section === 'cpsp' || !$canViewTSection) {
+            if (!empty($tSeatIds)) {
+                $query->where(function ($q) use ($tSeatIds) {
+                    $q->whereNotIn('petitions.seat_id', $tSeatIds)
+                      ->orWhereNull('petitions.seat_id');
+                });
+            }
+            $query->whereNotExists(function ($sub) {
+                $sub->select(\Illuminate\Support\Facades\DB::raw(1))
+                    ->from('seats')
+                    ->whereColumn('seats.seat_id', 'petitions.seat_id')
+                    ->where(function ($sq) {
+                        $sq->where('seats.seat_name', 'like', '%T Section%')
+                           ->orWhere('seats.seat_name', 'like', '%T-Section%')
+                           ->orWhere('seats.seat_name', 'like', 'T-%')
+                           ->orWhere('seats.seat_name', 'like', 'T1%')
+                           ->orWhere('seats.seat_name', 'like', 'T2%')
+                           ->orWhere('seats.seat_name', 'like', 'T3%');
+                    });
+            });
+        }
+
+        $currentSeatUser = $user->currentSeatUser();
+        $currentSeat = $currentSeatUser?->seat;
+        $isCpspUser = $user->hasRole(['cpsp', 'CPSP']) || ($currentSeat && ($currentSeat->hasRole(['cpsp', 'CPSP']) || str_contains(strtolower($currentSeat->seat_name), 'cpsp')));
+        $hasGlobalAccess = $user->hasRole(['super admin', 'Super Admin', 'developer', 'Developer', 'admin', 'Admin'])
+            || $user->canAccess('view all petitions')
+            || $user->canAccess('access admin dashboard');
+
+        if ($isCpspUser && !$hasGlobalAccess && ($section === 'cpsp' || !$canViewTSection)) {
+            $query->where(function ($q) use ($user, $currentSeat) {
+                if ($currentSeat) {
+                    $q->where('petitions.seat_id', $currentSeat->seat_id)
+                      ->orWhere('petitions.user_id', $user->user_id);
+                } else {
+                    $q->where('petitions.user_id', $user->user_id);
+                }
+            });
+        }
     }
 
 

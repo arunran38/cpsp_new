@@ -97,6 +97,20 @@
                             </div>
                         </div>
 
+                        <!-- Processing Scope -->
+                        <div class="w-full sm:w-40 shrink-0 flex flex-col justify-end">
+                            <label class="text-[11px] font-bold text-blue-600 uppercase tracking-wider flex items-center gap-1.5 mb-1.5 h-4">
+                                <i data-lucide="activity" class="h-3.5 w-3.5 text-blue-500"></i>
+                                <span>Petition Status</span>
+                            </label>
+                            <select name="processing_scope" id="processing_scope"
+                                class="w-full px-3 h-11 bg-white rounded-xl border border-blue-200/80 shadow-sm focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-xs sm:text-sm font-semibold text-slate-700 transition-all hover:border-blue-300 cursor-pointer">
+                                <option value="all" {{ ($processing_scope ?? 'all') === 'all' ? 'selected' : '' }}>All Active</option>
+                                <option value="processed" {{ ($processing_scope ?? '') === 'processed' ? 'selected' : '' }}>Processed Only</option>
+                                <option value="pending" {{ ($processing_scope ?? '') === 'pending' ? 'selected' : '' }}>Pending Only</option>
+                            </select>
+                        </div>
+
                         <!-- Date From -->
                         <div class="w-full sm:w-36 lg:w-36 shrink-0 flex flex-col justify-end">
                             <label class="text-[11px] font-bold text-blue-600 uppercase tracking-wider flex items-center gap-1.5 mb-1.5 h-4">

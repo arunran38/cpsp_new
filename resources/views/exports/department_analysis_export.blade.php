@@ -54,6 +54,13 @@
                     </td>
                 </tr>
             @endif
+            @if(($unassigned_dept_count ?? 0) > 0)
+                <tr>
+                    <td colspan="3" style="text-align: left; background-color: #fffbeb; color: #92400e; font-size: 9pt;">
+                        Note: {{ $unassigned_dept_count }} active petition(s) within the selected filters have no Accused Department assigned and are excluded from departmental totals.
+                    </td>
+                </tr>
+            @endif
         </tbody>
     </table>
 </body>

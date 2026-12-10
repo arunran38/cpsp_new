@@ -234,15 +234,34 @@
 
                             {{-- 4. Delete (for returned petitions) --}}
                             @if($item->is_returned_to_inward && (Auth::user()->canAccess('delete inward petitions') || Auth::user()->canAccess('access admin dashboard')))
+                                @php
+                                    $hasOrigLink = $item->linked_petition_id !== null;
+                                    $activeDupCount = $item->duplicates->count();
+                                    $isLinkedBlocked = $hasOrigLink || $activeDupCount > 0;
+                                    $linkedSummary = '';
+                                    $unlinkUrl = '';
+                                    if ($hasOrigLink) {
+                                        $origRec = $item->originalPetition?->receipt_no ?? ('ID ' . $item->linked_petition_id);
+                                        $linkedSummary = "This petition is linked to Receipt No: {$origRec}.";
+                                        $unlinkUrl = route('petitions.show', $item->hashid);
+                                    } elseif ($activeDupCount > 0) {
+                                        $dupReceipts = $item->duplicates->pluck('receipt_no')->filter()->take(5)->implode(', ');
+                                        $linkedSummary = "{$activeDupCount} linked duplicate(s) point to this petition ({$dupReceipts}).";
+                                        $unlinkUrl = route('petitions.show', $item->hashid);
+                                    }
+                                @endphp
                                 <button type="button" @click="$dispatch('open-delete-modal', { 
                                         id: '{{ $item->hashid }}', 
                                         receipt: {{ json_encode($item->receipt_no) }},
-                                        reason: {{ json_encode($item->return_reason ?? '') }}
+                                        reason: {{ json_encode($item->return_reason ?? '') }},
+                                        isLinked: {{ json_encode($isLinkedBlocked) }},
+                                        linkedSummary: {{ json_encode($linkedSummary) }},
+                                        unlinkUrl: {{ json_encode($unlinkUrl) }}
                                     })"
-                                    class="inline-flex items-center justify-center w-8 h-8 bg-rose-50 text-rose-600 hover:text-rose-700 hover:bg-rose-100 rounded-lg transition-colors shadow-sm border border-rose-200 cursor-pointer" 
-                                    title="Delete this returned petition"
-                                    aria-label="Delete this returned petition">
-                                    <i data-lucide="trash-2" class="w-4 h-4 text-rose-500"></i>
+                                    class="inline-flex items-center justify-center w-8 h-8 rounded-lg transition-colors shadow-sm border cursor-pointer {{ $isLinkedBlocked ? 'bg-amber-50 text-amber-600 hover:bg-amber-100 border-amber-300' : 'bg-rose-50 text-rose-600 hover:text-rose-700 hover:bg-rose-100 border-rose-200' }}" 
+                                    title="{{ $isLinkedBlocked ? $linkedSummary . ' Please unlink before deleting.' : 'Delete this returned petition' }}"
+                                    aria-label="{{ $isLinkedBlocked ? 'Delete blocked by linked references' : 'Delete this returned petition' }}">
+                                    <i data-lucide="trash-2" class="w-4 h-4 {{ $isLinkedBlocked ? 'text-amber-600' : 'text-rose-500' }}"></i>
                                     <span class="sr-only">Delete</span>
                                 </button>
                             @endif

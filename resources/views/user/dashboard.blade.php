@@ -38,45 +38,42 @@
 
     if ($isInwardRole) {
         $inwardUserIds = \App\Models\User::role(['inward', 'Inward'])->pluck('user_id')->push($user->user_id)->unique();
-        $petitions = \App\Models\Petition::where(function($q) use ($inwardSeatIds, $inwardUserIds, $currentSeat) {
-                $q->whereIn('created_by_seat_id', $inwardSeatIds)
-                  ->orWhereIn('user_id', $inwardUserIds);
-                if ($currentSeat) {
-                    $q->orWhere('seat_id', $currentSeat->seat_id);
-                }
-            })
-            ->whereNull('linked_petition_id')
-            ->get();
+        $baseQuery = \App\Models\Petition::where(function($q) use ($inwardSeatIds, $inwardUserIds, $currentSeat) {
+            $q->whereIn('created_by_seat_id', $inwardSeatIds)
+              ->orWhereIn('user_id', $inwardUserIds);
+            if ($currentSeat) {
+                $q->orWhere('seat_id', $currentSeat->seat_id);
+            }
+        });
     } elseif ($currentSeat) {
-        $petitions = \App\Models\Petition::where('seat_id', $currentSeat->seat_id)
-            ->where('is_returned_to_inward', false)
-            ->whereNull('linked_petition_id')
-            ->get();
+        $baseQuery = \App\Models\Petition::where('seat_id', $currentSeat->seat_id);
     } elseif ($user->canAccess('access admin dashboard')) {
-        $petitions = \App\Models\Petition::where('is_returned_to_inward', false)
-            ->whereNull('linked_petition_id')
-            ->get();
+        $baseQuery = \App\Models\Petition::query();
     } else {
-        $petitions = \App\Models\Petition::where('user_id', $user->user_id)
-            ->where('is_returned_to_inward', false)
-            ->whereNull('linked_petition_id')
-            ->get();
+        $baseQuery = \App\Models\Petition::where('user_id', $user->user_id);
     }
 
-    // Stat Metrics
-    $totalPetitions = $petitions->count();
-    $processedPetitions = $petitions->filter(fn($p) => (bool)$p->is_cpsp_processed)->count();
-    $inwardCount = $petitions->filter(fn($p) => !$p->is_cpsp_processed && !$p->is_returned_to_inward)->count();
-    $forwarded = $petitions->filter(fn($p) => $p->status === 'Forwarded')->count();
-    $vrsReceived = $petitions->filter(fn($p) => $p->status === 'VR_Received')->count();
-    $finalDecisions = $petitions->filter(fn($p) => in_array($p->status, ['Closed', 'Sent_to_Govt', 'Sent_to_SPC', 'Internal_Vigilance']))->count();
+    // Stat Metrics using Single Source of Truth
+    $metrics = app(\App\Services\PetitionStatisticsService::class)->getDashboardMetrics($baseQuery);
+
+    $totalPetitions = $isInwardRole ? $metrics['total_inward_petitions'] : $metrics['total_petitions'];
+    $processedPetitions = $metrics['processed'];
+    $inwardCount = $metrics['unprocessed'];
+    $forwarded = $metrics['forwarded'];
+    $vrsReceived = $metrics['vr_reports'];
+    $finalDecisions = $metrics['decisions'];
 
     if ($isInwardRole) {
-        $totalInwardCount = $petitions->count();
-        $todayInwardCount = $petitions->filter(fn($p) => \Carbon\Carbon::parse($p->created_at)->isToday())->count();
-        $sentToCpspCount = $petitions->filter(fn($p) => !$p->is_returned_to_inward)->count();
-        $returnedFromCpspCount = $petitions->filter(fn($p) => (bool)$p->is_returned_to_inward)->count();
+        $totalInwardCount = $metrics['total_inward_petitions'];
+        $todayInwardCount = $metrics['today_inward'];
+        $sentToCpspCount = $metrics['transferred_to_desks'];
+        $returnedFromCpspCount = $metrics['returned_to_inward'];
     }
+
+    $petitions = (clone $baseQuery)
+        ->where('status', '!=', \App\Models\Petition::STATUS_DUPLICATE)
+        ->when(!$isInwardRole, fn($q) => $q->where('is_returned_to_inward', false))
+        ->get();
 
     // Chart Data: Petitions by Nature (Only processed petitions for non-inward desks)
     $chartPetitions = $isInwardRole ? $petitions : $petitions->filter(fn($p) => (bool)$p->is_cpsp_processed);
@@ -104,12 +101,12 @@
     }
 
     $trendDataFiltered = $chartPetitions->filter(function($p) use ($startDate, $endDate) {
-        $pDate = \Carbon\Carbon::parse($p->date_of_petition_received);
+        $pDate = \Carbon\Carbon::parse($p->date_of_petition_received ?? $p->created_at);
         return $pDate->between($startDate->startOfDay(), $endDate->endOfDay());
     });
 
     $dailyStats = $trendDataFiltered->map(function ($p) {
-        return \Carbon\Carbon::parse($p->date_of_petition_received)->format('Y-m-d');
+        return \Carbon\Carbon::parse($p->date_of_petition_received ?? $p->created_at)->format('Y-m-d');
     })->countBy();
 
     $chartLabels = [];
@@ -139,30 +136,27 @@
                         $q->orWhere('seat_id', $currentSeat->seat_id);
                     }
                 })
-                ->whereNull('linked_petition_id')
+                ->where('status', '!=', \App\Models\Petition::STATUS_DUPLICATE)
                 ->orderBy('created_at', 'desc')
                 ->take(5)
                 ->get();
         } elseif ($currentSeat) {
             $recentPetitions = \App\Models\Petition::with(['addresses', 'latestForwarding', 'decision'])
                 ->where('seat_id', $currentSeat->seat_id)
-                ->where('is_returned_to_inward', false)
-                ->whereNull('linked_petition_id')
+                ->activeForCounts()
                 ->orderBy('created_at', 'desc')
                 ->take(5)
                 ->get();
         } elseif ($user->canAccess('access admin dashboard')) {
             $recentPetitions = \App\Models\Petition::with(['addresses', 'latestForwarding', 'decision'])
-                ->where('is_returned_to_inward', false)
-                ->whereNull('linked_petition_id')
+                ->activeForCounts()
                 ->orderBy('created_at', 'desc')
                 ->take(5)
                 ->get();
         } else {
             $recentPetitions = \App\Models\Petition::with(['addresses', 'latestForwarding', 'decision'])
                 ->where('user_id', $user->user_id)
-                ->where('is_returned_to_inward', false)
-                ->whereNull('linked_petition_id')
+                ->activeForCounts()
                 ->orderBy('created_at', 'desc')
                 ->take(5)
                 ->get();

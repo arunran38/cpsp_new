@@ -60,12 +60,13 @@ class InwardCreatorStatisticsExport implements FromArray, WithHeadings, WithStyl
                 $row[] = $stat['processed'];
                 $row[] = $stat['pending'];
             }
+            $row[] = $stat['duplicates'] ?? 0;
 
             $rows[] = $row;
         }
 
         // Empty row before summary
-        $emptyRow = array_fill(0, $this->canViewProcessed ? 8 : 6, '');
+        $emptyRow = array_fill(0, $this->canViewProcessed ? 9 : 7, '');
         $rows[] = $emptyRow;
 
         // Summary Row
@@ -82,6 +83,7 @@ class InwardCreatorStatisticsExport implements FromArray, WithHeadings, WithStyl
             $summaryRow[] = $this->summaryTotals['processed'];
             $summaryRow[] = $this->summaryTotals['pending'];
         }
+        $summaryRow[] = $this->summaryTotals['duplicates'] ?? 0;
 
         $rows[] = $summaryRow;
 
@@ -121,6 +123,7 @@ class InwardCreatorStatisticsExport implements FromArray, WithHeadings, WithStyl
             $headings[3][] = 'Processed';
             $headings[3][] = 'Pending';
         }
+        $headings[3][] = 'Duplicates';
 
         return $headings;
     }
@@ -128,7 +131,7 @@ class InwardCreatorStatisticsExport implements FromArray, WithHeadings, WithStyl
     public function styles(Worksheet $sheet): array
     {
         $lastRow = count($this->creatorStats) + 6; // 4 heading rows + data + empty row + summary
-        $lastCol = $this->canViewProcessed ? 'H' : 'F';
+        $lastCol = $this->canViewProcessed ? 'I' : 'G';
 
         // Merge title rows so it doesn't break AutoSize on Column A
         $sheet->mergeCells("A1:{$lastCol}1");

@@ -39,6 +39,14 @@ class Petition extends Model
     public const STATUS_CLOSED_BY_GOVT = 'Closed_by_Govt';
     public const STATUS_DUPLICATE = 'Duplicate';
 
+    public const FINAL_DECISION_STATUSES = [
+        self::STATUS_CLOSED,
+        self::STATUS_SENT_TO_GOVT,
+        self::STATUS_SENT_TO_SPC,
+        self::STATUS_INTERNAL_VIGILANCE,
+        self::STATUS_CLOSED_BY_GOVT,
+    ];
+
     // Mode of Petition Constants
     public const MODE_EMAIL = 'Email';
     public const MODE_WHATSAPP = 'Whatsapp';
@@ -670,19 +678,111 @@ class Petition extends Model
         });
     }
 
+    /**
+     * Scope: Active petitions eligible for operational and statistical workflow counts.
+     * Excludes returned-to-inward petitions and true duplicate petitions while preserving
+     * independent cross-section linked references (linked_petition_id IS NOT NULL with status != Duplicate).
+     */
+    public function scopeActiveForCounts(Builder $query): Builder
+    {
+        return $query->where('petitions.is_returned_to_inward', false)
+            ->where('petitions.status', '!=', self::STATUS_DUPLICATE);
+    }
+
+    /**
+     * Scope: Duplicate petitions (not returned to inward).
+     */
+    public function scopeOnlyDuplicates(Builder $query): Builder
+    {
+        return $query->where('petitions.is_returned_to_inward', false)
+            ->where('petitions.status', self::STATUS_DUPLICATE);
+    }
+
+    /**
+     * Scope: Filter petitions by origin ('inward', 'direct', or 'all').
+     */
+    public function scopeApplyOriginFilter(Builder $query, string $origin = 'all'): Builder
+    {
+        if ($origin === 'inward') {
+            return $query->originatedFromInward();
+        }
+
+        if ($origin === 'direct') {
+            return $query->whereNot(function (Builder $q) {
+                $q->originatedFromInward();
+            });
+        }
+
+        return $query;
+    }
+
+    /**
+     * Scope: Unified, properly bracketed date range filter for petition statistics and listings.
+     * Evaluates each date field inside its own [from, to] boundary so cross-field mismatches cannot occur.
+     */
+    public function scopeApplyDateRange(Builder $query, ?string $dateFrom, ?string $dateTo): Builder
+    {
+        if (!$dateFrom && !$dateTo) {
+            return $query;
+        }
+
+        $parsedFrom = null;
+        if ($dateFrom) {
+            try {
+                $parsedFrom = \Carbon\Carbon::parse($dateFrom)->format('Y-m-d');
+            } catch (\Exception $e) {
+                $parsedFrom = $dateFrom;
+            }
+        }
+
+        $parsedTo = null;
+        if ($dateTo) {
+            try {
+                $parsedTo = \Carbon\Carbon::parse($dateTo)->format('Y-m-d');
+            } catch (\Exception $e) {
+                $parsedTo = $dateTo;
+            }
+        }
+
+        return $query->where(function (Builder $q) use ($parsedFrom, $parsedTo) {
+            $q->where(function (Builder $sub) use ($parsedFrom, $parsedTo) {
+                if ($parsedFrom) {
+                    $sub->whereDate('petitions.date_of_petition_received', '>=', $parsedFrom);
+                }
+                if ($parsedTo) {
+                    $sub->whereDate('petitions.date_of_petition_received', '<=', $parsedTo);
+                }
+            })->orWhere(function (Builder $sub) use ($parsedFrom, $parsedTo) {
+                $sub->whereNull('petitions.date_of_petition_received');
+                if ($parsedFrom) {
+                    $sub->whereDate('petitions.created_at', '>=', $parsedFrom);
+                }
+                if ($parsedTo) {
+                    $sub->whereDate('petitions.created_at', '<=', $parsedTo);
+                }
+            })->orWhere(function (Builder $sub) use ($parsedFrom, $parsedTo) {
+                if ($parsedFrom) {
+                    $sub->whereDate('petitions.processed_at', '>=', $parsedFrom);
+                }
+                if ($parsedTo) {
+                    $sub->whereDate('petitions.processed_at', '<=', $parsedTo);
+                }
+            });
+        });
+    }
+
     public function scopeFilterByTab(Builder $query, string $tab): Builder
     {
         return match ($tab) {
-            'inward' => $query->where('is_cpsp_processed', false)
-                              ->where('is_returned_to_inward', false)
-                              ->whereNull('linked_petition_id')
-                              ->where('status', '!=', self::STATUS_DUPLICATE),
-            'received' => $query->where('status', self::STATUS_RECEIVED)->where('is_cpsp_processed', true),
-            'forwarded' => $query->where('status', self::STATUS_FORWARDED),
-            'vrs' => $query->where('status', self::STATUS_VR_RECEIVED),
-            'decisions' => $query->whereIn('status', [self::STATUS_SENT_TO_GOVT, self::STATUS_SENT_TO_SPC, self::STATUS_INTERNAL_VIGILANCE, self::STATUS_CLOSED]),
-            'all' => $query->where('is_cpsp_processed', true),
-            default => $query->where('is_cpsp_processed', true),
+            'inward' => $query->activeForCounts()->where('petitions.is_cpsp_processed', false),
+            'received' => $query->activeForCounts()->where('petitions.status', self::STATUS_RECEIVED)->where('petitions.is_cpsp_processed', true),
+            'forwarded' => $query->activeForCounts()->where('petitions.status', self::STATUS_FORWARDED),
+            'vrs' => $query->activeForCounts()->where('petitions.status', self::STATUS_VR_RECEIVED),
+            'decisions' => $query->activeForCounts()->whereIn('petitions.status', self::FINAL_DECISION_STATUSES),
+            'all_active' => $query->activeForCounts(),
+            'duplicates' => $query->onlyDuplicates(),
+            'all' => $query->activeForCounts()->where('petitions.is_cpsp_processed', true),
+            default => $query->activeForCounts()->where('petitions.is_cpsp_processed', true),
         };
     }
 
@@ -710,15 +810,25 @@ class Petition extends Model
         }
 
         if ($status === 'All_Final_Decisions') {
-            return $query->whereHas('decision');
+            return $query->whereIn('petitions.status', self::FINAL_DECISION_STATUSES);
         }
 
         if ($status === 'Pending') {
             return $query->doesntHave('decision');
         }
 
-        if ($status === 'IV' || $status === 'Internal Vigilance') {
-            return $query->whereHas('decision', fn($q) => $q->whereIn('final_decision', ['IV', 'Internal Vigilance']));
+        if ($status === 'IV' || $status === 'Internal Vigilance' || $status === 'Internal_Vigilance') {
+            return $query->where(function (Builder $q) {
+                $q->whereHas('decision', fn($dq) => $dq->whereIn('final_decision', ['IV', 'Internal Vigilance', 'Internal_Vigilance']))
+                  ->orWhere(function (Builder $sub) {
+                      $sub->whereDoesntHave('decision')
+                          ->where('petitions.status', self::STATUS_INTERNAL_VIGILANCE);
+                  });
+            });
+        }
+
+        if ($status === 'CV' || $status === 'CS') {
+            return $query->whereHas('decision', fn($q) => $q->whereIn('final_decision', ['CV', 'CS']));
         }
 
         if (in_array($status, $finalDecisionStatuses)) {
@@ -837,20 +947,7 @@ class Petition extends Model
             });
         }
 
-        // Combined OR filter: include petitions received within the date range (or created within range if received date is null) OR processed within the date range
-        return $query->where(function ($q) use ($parsedFrom, $parsedTo) {
-            $q->where(function ($sub) use ($parsedFrom, $parsedTo) {
-                if ($parsedFrom) $sub->whereDate('date_of_petition_received', '>=', $parsedFrom);
-                if ($parsedTo) $sub->whereDate('date_of_petition_received', '<=', $parsedTo);
-            })->orWhere(function ($sub) use ($parsedFrom, $parsedTo) {
-                $sub->whereNull('date_of_petition_received');
-                if ($parsedFrom) $sub->whereDate('created_at', '>=', $parsedFrom);
-                if ($parsedTo) $sub->whereDate('created_at', '<=', $parsedTo);
-            })->orWhere(function ($sub) use ($parsedFrom, $parsedTo) {
-                if ($parsedFrom) $sub->whereDate('processed_at', '>=', $parsedFrom);
-                if ($parsedTo) $sub->whereDate('processed_at', '<=', $parsedTo);
-            });
-        });
+        return $query->applyDateRange($dateFrom, $dateTo);
     }
 
     /**

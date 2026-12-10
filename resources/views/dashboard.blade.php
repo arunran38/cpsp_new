@@ -34,43 +34,29 @@
 
         // Base query for executive vs desk vs T-section
         if ($isTSectionDesk && $currentSeatUser) {
-            $basePetitionsQuery = \App\Models\Petition::where('seat_id', $currentSeatUser->seat_id)
-                ->whereNull('linked_petition_id');
+            $basePetitionsQuery = \App\Models\Petition::where('seat_id', $currentSeatUser->seat_id);
         } elseif ($isExecutive) {
-            $basePetitionsQuery = \App\Models\Petition::whereNull('linked_petition_id')->excludeTSectionIfNotAuthorized($user);
+            $basePetitionsQuery = \App\Models\Petition::query()->excludeTSectionIfNotAuthorized($user);
         } elseif ($isInwardDesk) {
             $basePetitionsQuery = \App\Models\Petition::accessibleInwardPetitions($user);
         } elseif ($currentSeatUser) {
-            $basePetitionsQuery = \App\Models\Petition::where('seat_id', $currentSeatUser->seat_id)
-                ->whereNull('linked_petition_id');
+            $basePetitionsQuery = \App\Models\Petition::where('seat_id', $currentSeatUser->seat_id);
         } else {
-            $basePetitionsQuery = \App\Models\Petition::where('user_id', $user->user_id)
-                ->whereNull('linked_petition_id');
+            $basePetitionsQuery = \App\Models\Petition::where('user_id', $user->user_id);
         }
 
-        // Optimize: Single SQL aggregation for high level metrics instead of 9 separate count queries
-        $metrics = (clone $basePetitionsQuery)->selectRaw("
-                COUNT(CASE WHEN is_returned_to_inward = 0 THEN 1 END) as desk_total_petitions,
-                COUNT(*) as total_inward_petitions,
-                COUNT(CASE WHEN is_cpsp_processed = 1 AND is_returned_to_inward = 0 THEN 1 END) as processed,
-                COUNT(CASE WHEN is_cpsp_processed = 0 AND is_returned_to_inward = 0 AND linked_petition_id IS NULL AND status != 'Duplicate' THEN 1 END) as unprocessed,
-                COUNT(CASE WHEN is_returned_to_inward = 0 AND status = 'Forwarded' THEN 1 END) as forwarded,
-                COUNT(CASE WHEN is_returned_to_inward = 0 AND status = 'VR_Received' THEN 1 END) as vr_reports,
-                COUNT(CASE WHEN is_returned_to_inward = 0 AND status IN ('Sent_to_Govt', 'Sent_to_SPC', 'Internal_Vigilance', 'Closed') THEN 1 END) as decisions,
-                COUNT(CASE WHEN (date_of_petition_received = CURRENT_DATE OR (date_of_petition_received IS NULL AND created_at >= ?)) THEN 1 END) as today_inward,
-                COUNT(CASE WHEN seat_id IS NOT NULL AND is_returned_to_inward = 0 THEN 1 END) as transferred_to_desks,
-                COUNT(CASE WHEN is_returned_to_inward = 1 THEN 1 END) as returned_to_inward
-            ", [now()->startOfDay()->toDateTimeString()])->first();
+        // Single Source of Truth SQL aggregation for dashboard metrics
+        $metrics = app(\App\Services\PetitionStatisticsService::class)->getDashboardMetrics($basePetitionsQuery);
 
-        $totalPetitions = $isInwardDesk ? (int) ($metrics->total_inward_petitions ?? 0) : (int) ($metrics->desk_total_petitions ?? 0);
-        $processed = (int) ($metrics->processed ?? 0);
-        $unprocessed = (int) ($metrics->unprocessed ?? 0);
-        $forwarded = (int) ($metrics->forwarded ?? 0);
-        $vrReports = (int) ($metrics->vr_reports ?? 0);
-        $decisions = (int) ($metrics->decisions ?? 0);
-        $todayInward = (int) ($metrics->today_inward ?? 0);
-        $transferredToDesks = (int) ($metrics->transferred_to_desks ?? 0);
-        $returnedToInward = (int) ($metrics->returned_to_inward ?? 0);
+        $totalPetitions = $isInwardDesk ? $metrics['total_inward_petitions'] : $metrics['total_petitions'];
+        $processed = $metrics['processed'];
+        $unprocessed = $metrics['unprocessed'];
+        $forwarded = $metrics['forwarded'];
+        $vrReports = $metrics['vr_reports'];
+        $decisions = $metrics['decisions'];
+        $todayInward = $metrics['today_inward'];
+        $transferredToDesks = $metrics['transferred_to_desks'];
+        $returnedToInward = $metrics['returned_to_inward'];
 
         // Vacant Seats mapping
         $vacantSeats = $canSeeVacantSeats ? \App\Models\Seat::whereDoesntHave('seatUsers', function ($q) {
@@ -102,8 +88,7 @@
                 ->withCount([
                     'petitionsReceived' => function ($q) use ($fromDate, $toDate) {
                         $q->where('is_cpsp_processed', true)
-                            ->where('is_returned_to_inward', false)
-                            ->whereBetween('date_of_petition_received', [$fromDate, $toDate]);
+                          ->applyDateRange($fromDate, $toDate);
                     }
                 ])
                 ->get();
@@ -117,11 +102,11 @@
         // Chart Data: Petition Status Distribution (Doughnut Chart)
         $statusStats = collect([]);
         if ($canSeeStatusChart) {
-            $statusQuery = $isTSectionDesk ? (clone $basePetitionsQuery) : \App\Models\Petition::whereBetween('date_of_petition_received', [$fromDate, $toDate])
-                ->excludeTSectionIfNotAuthorized($user)
-                ->whereNull('linked_petition_id');
+            $statusQuery = (clone $basePetitionsQuery)->activeForCounts();
+            if (!$isTSectionDesk) {
+                $statusQuery->applyDateRange($fromDate, $toDate);
+            }
             $statusStats = $statusQuery->where('is_cpsp_processed', true)
-                ->where('is_returned_to_inward', false)
                 ->groupBy('status')
                 ->get(['status', \Illuminate\Support\Facades\DB::raw('count(*) as count')])
                 ->pluck('count', 'status');
@@ -133,7 +118,7 @@
         // Petition trends and nature are scoped to the same seat as the dashboard metrics.
         $canSeeTrends = !$isSuperAdmin && $user->canAccess('view petition trends chart');
         $canSeeNature = !$isSuperAdmin && $user->canAccess('view petition nature chart');
-        $chartPetitionsQuery = clone $basePetitionsQuery;
+        $chartPetitionsQuery = (clone $basePetitionsQuery)->where('status', '!=', \App\Models\Petition::STATUS_DUPLICATE);
         if (!$isInwardDesk) {
             $chartPetitionsQuery->where('is_cpsp_processed', true)
                 ->where('is_returned_to_inward', false);
@@ -197,14 +182,11 @@
         if ($canSeeDistrictChart) {
             $districts = \App\Models\District::orderBy('district_id')->get();
             $districtQuery = (clone $basePetitionsQuery)
-                ->where('is_returned_to_inward', false)
+                ->activeForCounts()
                 ->where('is_cpsp_processed', true);
 
-            if (!empty($districtFromDate)) {
-                $districtQuery->whereDate('date_of_petition_received', '>=', $districtFromDate);
-            }
-            if (!empty($districtToDate)) {
-                $districtQuery->whereDate('date_of_petition_received', '<=', $districtToDate);
+            if (!empty($districtFromDate) || !empty($districtToDate)) {
+                $districtQuery->applyDateRange($districtFromDate, $districtToDate);
             }
 
             $districtCounts = (clone $districtQuery)
@@ -228,6 +210,7 @@
         $recentPetitions = collect([]);
         if ($canSeeRecentPetitions) {
             $recentPetitions = (clone $basePetitionsQuery)
+                ->where('status', '!=', \App\Models\Petition::STATUS_DUPLICATE)
                 ->with(['addresses', 'latestForwarding', 'decision', 'seat', 'processedBySeat', 'processedByUser'])
                 ->orderBy('created_at', 'desc')
                 ->take(5)
@@ -561,7 +544,9 @@
                                     <i data-lucide="bar-chart-3" class="w-5 h-5 text-indigo-600"></i>
                                     Seat Distribution
                                 </h2>
-                                <p class="text-xs text-slate-500 mt-0.5">Processed Petitions Across Active Seats</p>
+                                <p class="text-xs text-slate-500 mt-0.5">
+                                    Processed Petitions Across Active Seats ({{ \Carbon\Carbon::parse($fromDate)->format('d M Y') }} – {{ \Carbon\Carbon::parse($toDate)->format('d M Y') }})
+                                </p>
                             </div>
 
                             <!-- Date Filter Form -->
@@ -607,7 +592,9 @@
                                     <i data-lucide="pie-chart" class="w-5 h-5 text-purple-600"></i>
                                     Petition Status Distribution
                                 </h2>
-                                <p class="text-xs text-slate-500 mt-0.5">Status breakdown of processed petitions</p>
+                                <p class="text-xs text-slate-500 mt-0.5">
+                                    Status breakdown of processed petitions ({{ \Carbon\Carbon::parse($fromDate)->format('d M Y') }} – {{ \Carbon\Carbon::parse($toDate)->format('d M Y') }})
+                                </p>
                             </div>
                         </div>
 

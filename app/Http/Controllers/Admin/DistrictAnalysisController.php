@@ -133,16 +133,11 @@ class DistrictAnalysisController extends Controller
 
         $query = Petition::query()
             ->whereNull('deleted_at')
-            ->whereNull('linked_petition_id')
-            ->where('is_returned_to_inward', false)
+            ->activeForCounts()
             ->where('is_cpsp_processed', true);
 
-        if (!empty($filters['date_from'])) {
-            $query->whereDate('date_of_petition_received', '>=', $filters['date_from']);
-        }
-
-        if (!empty($filters['date_to'])) {
-            $query->whereDate('date_of_petition_received', '<=', $filters['date_to']);
+        if (!empty($filters['date_from']) || !empty($filters['date_to'])) {
+            $query->applyDateRange($filters['date_from'] ?? null, $filters['date_to'] ?? null);
         }
 
         if (!empty($filters['status'])) {

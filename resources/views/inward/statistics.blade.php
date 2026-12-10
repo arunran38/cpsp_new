@@ -233,7 +233,8 @@
                                 @php
                                     $defaultCreatorScope = ($canCreateInward ?? false) ? (($canViewAllStats ?? false) ? 'all' : 'my_petitions') : 'all';
                                     $defaultSec = $defaultSection ?? 'all';
-                                    $hasActiveFilters = $dateFrom || $dateTo || (($section ?? $defaultSec) !== $defaultSec) || (($selectedCreator ?? '') !== $defaultCreatorScope) || (($origin ?? 'inward') !== 'inward');
+                                    $defaultOrg = $defaultOrigin ?? (request()->routeIs('admin.reports.pendency*') ? 'all' : 'inward');
+                                    $hasActiveFilters = $dateFrom || $dateTo || (($section ?? $defaultSec) !== $defaultSec) || (($selectedCreator ?? '') !== $defaultCreatorScope) || (($origin ?? $defaultOrg) !== $defaultOrg);
                                 @endphp
                                 @if($hasActiveFilters)
                                     <a href="{{ request()->routeIs('admin.reports.pendency*') ? route('admin.reports.pendency') : route('inward.statistics') }}" title="Clear Filters"
@@ -357,13 +358,22 @@
                             @if(auth()->user()->canAccess('view processed statistics'))
                                 <th class="px-4 py-4 text-center">Processed</th>
                                 <th class="px-4 py-4 text-center">Pending</th>
+                                <th class="px-4 py-4 text-center" title="Duplicate Petitions">Duplicates</th>
                                 <th class="px-6 py-4 w-40">Progress</th>
+                            @else
+                                <th class="px-4 py-4 text-center" title="Duplicate Petitions">Duplicates</th>
                             @endif
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-100 text-sm">
                         @php
                             $creatorParam = ($selectedCreator && $selectedCreator !== 'all') ? ['creator_id' => $selectedCreator] : [];
+                            $commonFilterParams = array_filter(array_merge([
+                                'origin' => $origin ?? 'inward',
+                                'section' => $section ?? 'all',
+                                'date_from' => request('date_from'),
+                                'date_to' => request('date_to'),
+                            ], $creatorParam));
                         @endphp
                         @forelse($seatStats as $index => $stat)
                             <tr class="hover:bg-slate-50/50 transition-colors group">
@@ -376,22 +386,28 @@
                                 <td class="px-4 py-4 text-center">
                                     <a href="{{ ($origin ?? 'inward') === 'inward' 
                                             ? route('inward.enter_petition', array_filter(array_merge(['seat_id' => $stat['seat_id'], 'date_from' => request('date_from'), 'date_to' => request('date_to'), 'hide_form' => 1], $creatorParam))) . '#view-inward-petitions'
-                                            : route('petitions.reports', array_filter(array_merge(['seat_id' => $stat['seat_id'], 'date_from' => request('date_from'), 'date_to' => request('date_to')], $creatorParam))) }}"
+                                            : route('petitions.reports', array_merge(['tab' => 'all', 'seat_id' => $stat['seat_id']], $commonFilterParams)) }}"
                                         class="font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 hover:text-indigo-700 px-2.5 py-0.5 rounded border border-slate-200 transition-colors block cursor-pointer text-center">
                                         {{ $stat['total_sent'] }}
                                     </a>
                                 </td>
                                 @if(auth()->user()->canAccess('view processed statistics'))
                                     <td class="px-4 py-4 text-center">
-                                        <a href="{{ route('petitions.reports', array_filter(array_merge(['seat_id' => $stat['seat_id'], 'date_from' => request('date_from'), 'date_to' => request('date_to'), 'status' => 'Processed'], $creatorParam))) }}"
+                                        <a href="{{ route('petitions.reports', array_merge(['tab' => 'all', 'seat_id' => $stat['seat_id']], $commonFilterParams)) }}"
                                             class="font-bold text-teal-700 bg-teal-50 hover:bg-teal-100 hover:text-teal-900 px-2.5 py-0.5 rounded border border-teal-200 transition-colors block cursor-pointer text-center">
                                             {{ $stat['processed'] }}
                                         </a>
                                     </td>
                                     <td class="px-4 py-4 text-center">
-                                        <a href="{{ route('petitions.reports', array_filter(array_merge(['seat_id' => $stat['seat_id'], 'date_from' => request('date_from'), 'date_to' => request('date_to'), 'status' => 'Pending'], $creatorParam))) }}"
+                                        <a href="{{ route('petitions.index', array_merge(['tab' => 'inward', 'seat_id' => $stat['seat_id']], $commonFilterParams)) }}"
                                             class="font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 hover:text-rose-900 px-2.5 py-0.5 rounded border border-rose-200 transition-colors block cursor-pointer text-center">
                                             {{ $stat['pending'] }}
+                                        </a>
+                                    </td>
+                                    <td class="px-4 py-4 text-center">
+                                        <a href="{{ route('petitions.reports', array_merge(['tab' => 'all', 'status' => 'Duplicate', 'include_duplicates' => 1, 'seat_id' => $stat['seat_id']], $commonFilterParams)) }}"
+                                            class="font-bold text-slate-600 bg-slate-50 hover:bg-slate-100 hover:text-slate-900 px-2.5 py-0.5 rounded border border-slate-200 transition-colors block cursor-pointer text-center">
+                                            {{ $stat['duplicates'] ?? 0 }}
                                         </a>
                                     </td>
                                     <td class="px-6 py-4">
@@ -406,11 +422,17 @@
                                             <span class="text-[10px] font-bold text-slate-500 w-8 text-right">{{ $percent }}%</span>
                                         </div>
                                     </td>
+                                @else
+                                    <td class="px-4 py-4 text-center">
+                                        <span class="font-bold text-slate-600 bg-slate-50 px-2.5 py-0.5 rounded border border-slate-200 block text-center">
+                                            {{ $stat['duplicates'] ?? 0 }}
+                                        </span>
+                                    </td>
                                 @endif
                             </tr>
                         @empty
                             <tr>
-                                <td colspan="5" class="px-6 py-16 text-center text-slate-400">
+                                <td colspan="{{ auth()->user()->canAccess('view processed statistics') ? 7 : 4 }}" class="px-6 py-16 text-center text-slate-400">
                                     <div class="flex flex-col items-center justify-center gap-3">
                                         <div class="w-16 h-16 bg-slate-50 rounded-full flex items-center justify-center">
                                             <i data-lucide="inbox" class="w-8 h-8 text-slate-300"></i>
@@ -430,7 +452,9 @@
                             </td>
                             <td
                                 class="px-4 py-5 text-center font-black text-lg text-white hover:text-indigo-300 transition-colors">
-                                <a href="{{ route('inward.enter_petition', array_filter(array_merge(['date_from' => request('date_from'), 'date_to' => request('date_to'), 'hide_form' => 1], $creatorParam))) }}#view-inward-petitions"
+                                <a href="{{ ($origin ?? 'inward') === 'inward'
+                                        ? route('inward.enter_petition', array_filter(array_merge(['date_from' => request('date_from'), 'date_to' => request('date_to'), 'hide_form' => 1], $creatorParam))) . '#view-inward-petitions'
+                                        : route('petitions.reports', array_merge(['tab' => 'all'], $commonFilterParams)) }}"
                                     class="block">
                                     {{ $summaryTotals['totalSent'] }}
                                 </a>
@@ -438,16 +462,23 @@
                             @if(auth()->user()->canAccess('view processed statistics'))
                                 <td
                                     class="px-4 py-5 text-center font-black text-lg text-emerald-400 hover:text-emerald-300 transition-colors">
-                                    <a href="{{ route('petitions.reports', array_filter(array_merge(['date_from' => request('date_from'), 'date_to' => request('date_to'), 'status' => 'Processed'], $creatorParam))) }}"
+                                    <a href="{{ route('petitions.reports', array_merge(['tab' => 'all'], $commonFilterParams)) }}"
                                         class="block">
                                         {{ $summaryTotals['processed'] }}
                                     </a>
                                 </td>
                                 <td
                                     class="px-4 py-5 text-center font-black text-lg text-rose-400 hover:text-rose-300 transition-colors">
-                                    <a href="{{ route('petitions.reports', array_filter(array_merge(['date_from' => request('date_from'), 'date_to' => request('date_to'), 'status' => 'Pending'], $creatorParam))) }}"
+                                    <a href="{{ route('petitions.index', array_merge(['tab' => 'inward'], $commonFilterParams)) }}"
                                         class="block">
                                         {{ $summaryTotals['pending'] }}
+                                    </a>
+                                </td>
+                                <td
+                                    class="px-4 py-5 text-center font-black text-lg text-slate-300 hover:text-white transition-colors">
+                                    <a href="{{ route('petitions.reports', array_merge(['tab' => 'all', 'status' => 'Duplicate', 'include_duplicates' => 1], $commonFilterParams)) }}"
+                                        class="block">
+                                        {{ $summaryTotals['duplicates'] ?? 0 }}
                                     </a>
                                 </td>
                                 <td class="px-6 py-5">
@@ -462,6 +493,10 @@
                                         <span
                                             class="text-[10px] font-bold text-slate-300 w-8 text-right">{{ $totalPercent }}%</span>
                                     </div>
+                                </td>
+                            @else
+                                <td class="px-4 py-5 text-center font-black text-lg text-slate-300">
+                                    {{ $summaryTotals['duplicates'] ?? 0 }}
                                 </td>
                             @endif
                         </tr>
@@ -482,7 +517,10 @@
                             @if(auth()->user()->canAccess('view processed statistics'))
                                 <th class="px-4 py-4 text-center">Processed</th>
                                 <th class="px-4 py-4 text-center">Pending</th>
+                                <th class="px-4 py-4 text-center">Duplicates</th>
                                 <th class="px-6 py-4 w-40">Progress</th>
+                            @else
+                                <th class="px-4 py-4 text-center">Duplicates</th>
                             @endif
                         </tr>
                     </thead>
@@ -523,22 +561,28 @@
                                 <td class="px-4 py-4 text-center">
                                     <a href="{{ ($origin ?? 'inward') === 'inward' 
                                             ? route('inward.enter_petition', array_filter(['creator_id' => $cStat['user_id'], 'date_from' => request('date_from'), 'date_to' => request('date_to'), 'hide_form' => 1])) . '#view-inward-petitions'
-                                            : route('petitions.reports', array_filter(['creator_id' => $cStat['user_id'], 'date_from' => request('date_from'), 'date_to' => request('date_to')])) }}"
+                                            : route('petitions.reports', array_filter(['tab' => 'all', 'creator_id' => $cStat['user_id'], 'origin' => $origin ?? 'inward', 'section' => $section ?? 'all', 'date_from' => request('date_from'), 'date_to' => request('date_to')])) }}"
                                         class="font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 hover:text-indigo-700 px-2.5 py-0.5 rounded border border-slate-200 transition-colors block cursor-pointer text-center">
                                         {{ $cStat['total_created'] }}
                                     </a>
                                 </td>
                                 @if(auth()->user()->canAccess('view processed statistics'))
                                     <td class="px-4 py-4 text-center">
-                                        <a href="{{ route('petitions.reports', array_filter(['creator_id' => $cStat['user_id'], 'date_from' => request('date_from'), 'date_to' => request('date_to'), 'status' => 'Processed'])) }}"
+                                        <a href="{{ route('petitions.reports', array_filter(['tab' => 'all', 'creator_id' => $cStat['user_id'], 'origin' => $origin ?? 'inward', 'section' => $section ?? 'all', 'date_from' => request('date_from'), 'date_to' => request('date_to')])) }}"
                                             class="font-bold text-teal-700 bg-teal-50 hover:bg-teal-100 hover:text-teal-900 px-2.5 py-0.5 rounded border border-teal-200 transition-colors block cursor-pointer text-center">
                                             {{ $cStat['processed'] }}
                                         </a>
                                     </td>
                                     <td class="px-4 py-4 text-center">
-                                        <a href="{{ route('petitions.reports', array_filter(['creator_id' => $cStat['user_id'], 'date_from' => request('date_from'), 'date_to' => request('date_to'), 'status' => 'Pending'])) }}"
+                                        <a href="{{ route('petitions.index', array_filter(['tab' => 'inward', 'creator_id' => $cStat['user_id'], 'origin' => $origin ?? 'inward', 'section' => $section ?? 'all', 'date_from' => request('date_from'), 'date_to' => request('date_to')])) }}"
                                             class="font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 hover:text-rose-900 px-2.5 py-0.5 rounded border border-rose-200 transition-colors block cursor-pointer text-center">
                                             {{ $cStat['pending'] }}
+                                        </a>
+                                    </td>
+                                    <td class="px-4 py-4 text-center">
+                                        <a href="{{ route('petitions.reports', array_filter(['tab' => 'all', 'status' => 'Duplicate', 'include_duplicates' => 1, 'creator_id' => $cStat['user_id'], 'origin' => $origin ?? 'inward', 'section' => $section ?? 'all', 'date_from' => request('date_from'), 'date_to' => request('date_to')])) }}"
+                                            class="font-bold text-slate-600 bg-slate-50 hover:bg-slate-100 hover:text-slate-900 px-2.5 py-0.5 rounded border border-slate-200 transition-colors block cursor-pointer text-center">
+                                            {{ $cStat['duplicates'] ?? 0 }}
                                         </a>
                                     </td>
                                     <td class="px-6 py-4">
@@ -553,11 +597,17 @@
                                             <span class="text-[10px] font-bold text-slate-500 w-8 text-right">{{ $cPercent }}%</span>
                                         </div>
                                     </td>
+                                @else
+                                    <td class="px-4 py-4 text-center">
+                                        <span class="font-bold text-slate-600 bg-slate-50 px-2.5 py-0.5 rounded border border-slate-200 block text-center">
+                                            {{ $cStat['duplicates'] ?? 0 }}
+                                        </span>
+                                    </td>
                                 @endif
                             </tr>
                         @empty
                             <tr>
-                                <td colspan="{{ auth()->user()->canAccess('view processed statistics') ? 7 : 4 }}" class="px-6 py-16 text-center text-slate-400">
+                                <td colspan="{{ auth()->user()->canAccess('view processed statistics') ? 8 : 5 }}" class="px-6 py-16 text-center text-slate-400">
                                     <div class="flex flex-col items-center justify-center gap-3">
                                         <div class="w-16 h-16 bg-slate-50 rounded-full flex items-center justify-center">
                                             <i data-lucide="users" class="w-8 h-8 text-slate-300"></i>
@@ -576,7 +626,9 @@
                             </td>
                             <td
                                 class="px-4 py-5 text-center font-black text-lg text-white hover:text-indigo-300 transition-colors">
-                                <a href="{{ route('inward.enter_petition', array_filter(['date_from' => request('date_from'), 'date_to' => request('date_to'), 'hide_form' => 1])) }}#view-inward-petitions"
+                                <a href="{{ ($origin ?? 'inward') === 'inward'
+                                        ? route('inward.enter_petition', array_filter(['date_from' => request('date_from'), 'date_to' => request('date_to'), 'hide_form' => 1])) . '#view-inward-petitions'
+                                        : route('petitions.reports', array_filter(['tab' => 'all', 'origin' => $origin ?? 'inward', 'section' => $section ?? 'all', 'date_from' => request('date_from'), 'date_to' => request('date_to')])) }}"
                                     class="block">
                                     {{ $creatorSummaryTotals['totalCreated'] }}
                                 </a>
@@ -584,16 +636,23 @@
                             @if(auth()->user()->canAccess('view processed statistics'))
                                 <td
                                     class="px-4 py-5 text-center font-black text-lg text-emerald-400 hover:text-emerald-300 transition-colors">
-                                    <a href="{{ route('petitions.reports', array_filter(['date_from' => request('date_from'), 'date_to' => request('date_to'), 'status' => 'Processed'])) }}"
+                                    <a href="{{ route('petitions.reports', array_filter(['tab' => 'all', 'origin' => $origin ?? 'inward', 'section' => $section ?? 'all', 'date_from' => request('date_from'), 'date_to' => request('date_to')])) }}"
                                         class="block">
                                         {{ $creatorSummaryTotals['processed'] }}
                                     </a>
                                 </td>
                                 <td
                                     class="px-4 py-5 text-center font-black text-lg text-rose-400 hover:text-rose-300 transition-colors">
-                                    <a href="{{ route('petitions.reports', array_filter(['date_from' => request('date_from'), 'date_to' => request('date_to'), 'status' => 'Pending'])) }}"
+                                    <a href="{{ route('petitions.index', array_merge(['tab' => 'inward'], $commonFilterParams)) }}"
                                         class="block">
                                         {{ $creatorSummaryTotals['pending'] }}
+                                    </a>
+                                </td>
+                                <td
+                                    class="px-4 py-5 text-center font-black text-lg text-slate-300 hover:text-white transition-colors">
+                                    <a href="{{ route('petitions.reports', array_merge(['tab' => 'all', 'status' => 'Duplicate', 'include_duplicates' => 1], $commonFilterParams)) }}"
+                                        class="block">
+                                        {{ $creatorSummaryTotals['duplicates'] ?? 0 }}
                                     </a>
                                 </td>
                                 <td class="px-6 py-5">
@@ -608,6 +667,10 @@
                                         <span
                                             class="text-[10px] font-bold text-slate-300 w-8 text-right">{{ $cTotalPercent }}%</span>
                                     </div>
+                                </td>
+                            @else
+                                <td class="px-4 py-5 text-center font-black text-lg text-slate-300">
+                                    {{ $creatorSummaryTotals['duplicates'] ?? 0 }}
                                 </td>
                             @endif
                         </tr>

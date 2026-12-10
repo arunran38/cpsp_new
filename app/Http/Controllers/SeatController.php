@@ -8,6 +8,7 @@ use App\Models\SeatUser;
 use App\Models\Unit;
 use App\Http\Requests\StoreSeatRequest;
 use App\Http\Requests\UpdateSeatRequest;
+use App\Services\PetitionStatisticsService;
 use App\Support\SafeExceptionHandler;
 use Illuminate\Http\Request;
 use Illuminate\Http\RedirectResponse;
@@ -137,46 +138,9 @@ class SeatController extends Controller
      */
     public function statistics(Request $request): View
     {
-        $user = auth()->user();
-        abort_unless($user->canAccess('view seat diagnostics'), 403, 'Unauthorized access to seat statistics.');
+        $data = $this->buildDiagnosticsData($request);
 
-        $this->validateDateRange($request, 'date_from', 'date_to', [
-            'section' => 'nullable|string|in:all,cpsp,t_section',
-        ]);
-
-        $dateFrom = $request->input('date_from');
-        $dateTo = $request->input('date_to');
-        $section = $request->input('section', 'all');
-
-        $from = $dateFrom ? Carbon::parse($dateFrom)->startOfDay() : null;
-        $to = $dateTo ? Carbon::parse($dateTo)->endOfDay() : null;
-
-        $canCpsp = $user->canAccessCpspSection();
-        $canViewTSection = $user->canAccessTSectionDiagnostics() || $user->canAccessTSection();
-
-        if (!$canCpsp && !$canViewTSection) {
-            abort(403, 'Unauthorized. Section access permission required.');
-        }
-
-        if (!$canViewTSection && $section === 't_section') {
-            abort(403, 'Unauthorized. Special clearance required to access T-Section diagnostics.');
-        }
-        if (!$canCpsp && $section === 'cpsp') {
-            abort(403, 'Unauthorized. CPSP section clearance required.');
-        }
-        if (!$canViewTSection && $section === 'all') {
-            $section = 'cpsp';
-        }
-        if (!$canCpsp && $section === 'all') {
-            $section = 't_section';
-        }
-
-        $seats = $this->getFilteredSeatsQuery($section, $canViewTSection)
-                     ->withStatistics($from, $to)
-                     ->get()
-                     ->sortBy('seat_name', SORT_NATURAL | SORT_FLAG_CASE);
-
-        return view('admin.analytics.seats', compact('seats', 'dateFrom', 'dateTo', 'section', 'canViewTSection'));
+        return view('admin.analytics.seats', $data);
     }
 
     /**
@@ -187,41 +151,11 @@ class SeatController extends Controller
         $user = auth()->user();
         abort_unless($user->canAccess('view seat diagnostics') && $user->canAccess('export statistics'), 403, 'Unauthorized to export seat statistics.');
 
-        $this->validateDateRange($request, 'date_from', 'date_to', [
-            'section' => 'nullable|string|in:all,cpsp,t_section',
-        ]);
-
-        $dateFrom = $request->input('date_from');
-        $dateTo = $request->input('date_to');
-        $section = $request->input('section', 'all');
-
-        $from = $dateFrom ? Carbon::parse($dateFrom)->startOfDay() : null;
-        $to = $dateTo ? Carbon::parse($dateTo)->endOfDay() : null;
-
-        $canCpsp = $user->canAccessCpspSection();
-        $canViewTSection = $user->canAccessTSectionDiagnostics() || $user->canAccessTSection();
-
-        if (!$canCpsp && !$canViewTSection) {
-            abort(403, 'Unauthorized. Section access permission required.');
-        }
-
-        if (!$canViewTSection && $section === 't_section') {
-            abort(403, 'Unauthorized. Special clearance required to export T-Section statistics.');
-        }
-        if (!$canCpsp && $section === 'cpsp') {
-            abort(403, 'Unauthorized. CPSP section clearance required.');
-        }
-        if (!$canViewTSection && $section === 'all') {
-            $section = 'cpsp';
-        }
-        if (!$canCpsp && $section === 'all') {
-            $section = 't_section';
-        }
-
-        $seats = $this->getFilteredSeatsQuery($section, $canViewTSection)
-                     ->withStatistics($from, $to)
-                     ->get()
-                     ->sortBy('seat_name', SORT_NATURAL | SORT_FLAG_CASE);
+        $data = $this->buildDiagnosticsData($request);
+        $seats = $data['seats'];
+        $dateFrom = $data['dateFrom'];
+        $dateTo = $data['dateTo'];
+        $section = $data['section'];
 
         // Filename generation
         $filenameDateText = $dateFrom && $dateTo ? "{$dateFrom}_to_{$dateTo}" : ($dateFrom ? "from_{$dateFrom}" : ($dateTo ? "up_to_{$dateTo}" : "all_time"));
@@ -256,55 +190,73 @@ class SeatController extends Controller
     }
 
     /**
+     * Build unified diagnostics data using the single source of truth statistics service.
+     */
+    private function buildDiagnosticsData(Request $request): array
+    {
+        $user = auth()->user();
+        abort_unless($user->canAccess('view seat diagnostics'), 403, 'Unauthorized access to seat statistics.');
+
+        $this->validateDateRange($request, 'date_from', 'date_to', [
+            'section' => 'nullable|string|in:all,cpsp,t_section',
+        ]);
+
+        $dateFrom = $request->input('date_from');
+        $dateTo = $request->input('date_to');
+        $section = $request->input('section', 'all');
+
+        $canCpsp = $user->canAccessCpspSection();
+        $canViewTSection = $user->canAccessTSectionDiagnostics()
+            || $user->canAccessTSectionPending()
+            || $user->canAccessTSection();
+
+        if (!$canCpsp && !$canViewTSection) {
+            abort(403, 'Unauthorized. Section access permission required.');
+        }
+
+        if (!$canViewTSection && $section === 't_section') {
+            abort(403, 'Unauthorized. Special clearance required to access T-Section diagnostics.');
+        }
+        if (!$canCpsp && $section === 'cpsp') {
+            abort(403, 'Unauthorized. CPSP section clearance required.');
+        }
+        if (!$canViewTSection && $section === 'all') {
+            $section = 'cpsp';
+        }
+        if (!$canCpsp && $section === 'all') {
+            $section = 't_section';
+        }
+
+        $statsService = app(PetitionStatisticsService::class);
+
+        $seats = Seat::sortCollection(
+            $this->getFilteredSeatsQuery($section, $canViewTSection)->get()
+        );
+
+        $computed = $statsService->getSeatStatistics($seats, $user, [
+            'origin' => 'all',
+            'date_from' => $dateFrom,
+            'date_to' => $dateTo,
+        ]);
+
+        return [
+            'seats' => $computed['seats'],
+            'summaryTotals' => $computed['summaryTotals'],
+            'dateFrom' => $dateFrom,
+            'dateTo' => $dateTo,
+            'section' => $section,
+            'canCpsp' => $canCpsp,
+            'canViewTSection' => $canViewTSection,
+        ];
+    }
+
+    /**
      * Build base query for seats based on section filter and T-Section clearance.
      */
     private function getFilteredSeatsQuery(string $section = 'all', bool $canViewTSection = true): \Illuminate\Database\Eloquent\Builder
     {
-        $query = Seat::with('activeAssignment.user');
-
-        $cpspConstraint = function ($q) {
-            $q->where(function ($sq) {
-                $sq->whereHas('roles', fn($r) => $r->whereIn('name', ['CPSP', 'cpsp']))
-                   ->orWhereHas('activeAssignment.user.roles', fn($r) => $r->whereIn('name', ['CPSP', 'cpsp']))
-                   ->orWhere(function ($nameQuery) {
-                       $nameQuery->where('seat_name', 'like', 'CPSP%');
-                   });
-            })
-            ->where('seat_name', 'not like', 'SS %')
-            ->where('seat_name', 'not like', '%SS CPSP%')
-            ->where('seat_name', 'not like', '%Superintendent%')
-            ->whereDoesntHave('roles', fn($r) => $r->whereIn('name', ['SS CPSP', 'ss cpsp', 'Superintendent', 'superintendent', 'Inward', 'inward']));
-        };
-
-        if ($section === 't_section' && $canViewTSection) {
-            $tSeatIds = Seat::getTSectionSeatIds();
-            $query->where(function ($q) use ($tSeatIds) {
-                $q->whereIn('seat_id', $tSeatIds)
-                  ->orWhere('seat_name', 'like', '%T Section%')
-                  ->orWhere('seat_name', 'like', '%T-Section%')
-                  ->orWhereHas('roles', fn($r) => $r->whereIn('name', ['T Section', 't section', 'T-Section', 't-section']));
-            });
-        } elseif ($section === 'all' && $canViewTSection) {
-            // All: CPSP (excluding Superintendent / SS seats) and T-Section
-            $tSeatIds = Seat::getTSectionSeatIds();
-            $query->where(function ($q) use ($tSeatIds, $cpspConstraint) {
-                $q->where($cpspConstraint)
-                  ->orWhereIn('seat_id', $tSeatIds)
-                  ->orWhere('seat_name', 'like', '%T Section%')
-                  ->orWhere('seat_name', 'like', '%T-Section%')
-                  ->orWhereHas('roles', fn($r) => $r->whereIn('name', ['T Section', 't section', 'T-Section', 't-section']));
-            });
-        } else {
-            // CPSP only (strictly role CPSP, excluding SS CPSP / Superintendent)
-            $query->where($cpspConstraint);
-        }
-
-        $query->where('seat_name', 'not like', 'SS %')
-              ->where('seat_name', 'not like', '%SS CPSP%')
-              ->where('seat_name', 'not like', '%Superintendent%')
-              ->whereDoesntHave('roles', fn($r) => $r->whereIn('name', ['SS CPSP', 'ss cpsp', 'Superintendent', 'superintendent', 'Inward', 'inward']));
-
-        return $query;
+        return Seat::with('activeAssignment.user')
+            ->operationalForSection($section, $canViewTSection);
     }
 
     /**

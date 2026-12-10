@@ -67,12 +67,22 @@ class Seat extends Model
     }
 
     /**
-     * Relationship: Petitions assigned to this seat
+     * Relationship: Active petitions assigned to this seat (excluding duplicates and returned-to-inward).
      */
     public function petitionsReceived(): HasMany
     {
         return $this->hasMany(Petition::class, 'seat_id', 'seat_id')
-            ->whereNull('linked_petition_id')
+            ->where('status', '!=', Petition::STATUS_DUPLICATE)
+            ->where('is_returned_to_inward', false);
+    }
+
+    /**
+     * Relationship: Duplicate petitions assigned to this seat.
+     */
+    public function duplicatePetitions(): HasMany
+    {
+        return $this->hasMany(Petition::class, 'seat_id', 'seat_id')
+            ->where('status', Petition::STATUS_DUPLICATE)
             ->where('is_returned_to_inward', false);
     }
 
@@ -95,65 +105,138 @@ class Seat extends Model
     // --- Scopes ---
 
     /**
+     * Scope: Operational seats filtered consistently by section ('all', 'cpsp', 't_section')
+     * and T-Section clearance, excluding SS CPSP, Superintendent, and Inward seats.
+     */
+    public function scopeOperationalForSection(Builder $query, string $section = 'all', bool $canViewTSection = true): Builder
+    {
+        $tSeatIds = static::getTSectionSeatIds();
+
+        $cpspConstraint = function (Builder $q) {
+            $q->where(function (Builder $sq) {
+                $sq->whereHas('roles', fn($r) => $r->whereIn('name', ['CPSP', 'cpsp']))
+                   ->orWhereHas('activeAssignment.user.roles', fn($r) => $r->whereIn('name', ['CPSP', 'cpsp']))
+                   ->orWhere('seat_name', 'like', 'CPSP%');
+            })
+            ->where('seat_name', 'not like', 'SS %')
+            ->where('seat_name', 'not like', '%SS CPSP%')
+            ->where('seat_name', 'not like', '%Superintendent%')
+            ->whereDoesntHave('roles', fn($r) => $r->whereIn('name', [
+                'SS CPSP', 'ss cpsp', 'Superintendent', 'superintendent', 'Inward', 'inward',
+                'T Section', 't section', 'T-Section', 't-section',
+            ]));
+        };
+
+        $tSectionConstraint = function (Builder $q) use ($tSeatIds) {
+            if (!empty($tSeatIds)) {
+                $q->whereIn('seat_id', $tSeatIds)
+                  ->orWhere('seat_name', 'like', '%T Section%')
+                  ->orWhere('seat_name', 'like', '%T-Section%')
+                  ->orWhere('seat_name', 'like', 'T-%')
+                  ->orWhere('seat_name', 'like', 'T1%')
+                  ->orWhere('seat_name', 'like', 'T2%')
+                  ->orWhere('seat_name', 'like', 'T3%')
+                  ->orWhereHas('roles', fn($r) => $r->whereIn('name', [
+                      'T Section', 't section', 'T-Section', 't-section',
+                  ]));
+            } else {
+                $q->where('seat_name', 'like', '%T Section%')
+                  ->orWhere('seat_name', 'like', '%T-Section%')
+                  ->orWhere('seat_name', 'like', 'T-%')
+                  ->orWhere('seat_name', 'like', 'T1%')
+                  ->orWhere('seat_name', 'like', 'T2%')
+                  ->orWhere('seat_name', 'like', 'T3%')
+                  ->orWhereHas('roles', fn($r) => $r->whereIn('name', [
+                      'T Section', 't section', 'T-Section', 't-section',
+                  ]));
+            }
+        };
+
+        $query->where('is_active', true)
+            ->where('seat_name', 'not like', 'SS %')
+            ->where('seat_name', 'not like', '%SS CPSP%')
+            ->where('seat_name', 'not like', '%Superintendent%')
+            ->whereDoesntHave('roles', fn($r) => $r->whereIn('name', [
+                'SS CPSP', 'ss cpsp', 'Superintendent', 'superintendent', 'Inward', 'inward',
+            ]));
+
+        if ($section === 't_section' && $canViewTSection) {
+            return $query->where($tSectionConstraint);
+        }
+
+        if ($section === 'all' && $canViewTSection) {
+            return $query->where(function (Builder $q) use ($cpspConstraint, $tSectionConstraint) {
+                $q->where($cpspConstraint)->orWhere($tSectionConstraint);
+            });
+        }
+
+        return $query->where($cpspConstraint);
+    }
+
+    /**
      * Scope for Eager Loading Statistics with Counts
      */
     public function scopeWithStatistics(Builder $query, $from = null, $to = null): Builder
     {
         return $query->withCount([
-            'petitionsReceived as petitions_all_count' => fn($q) => $this->filterDates($q, $from, $to, 'date_of_petition_received'),
+            'petitionsReceived as petitions_all_count' => fn($q) => $this->filterDates($q, $from, $to),
             
             'petitionsReceived as inward_pending_count' => fn($q) => 
-                $this->filterDates($q, $from, $to, 'date_of_petition_received')
-                    ->where('status', Petition::STATUS_RECEIVED)
-                    ->where('is_cpsp_processed', false)
-                    ->where('is_returned_to_inward', false),
+                $this->filterDates($q, $from, $to)
+                    ->where('is_cpsp_processed', false),
 
             'petitionsReceived as petitions_processed_count' => fn($q) => 
-                $this->filterDates($q, $from, $to, 'date_of_petition_received')
+                $this->filterDates($q, $from, $to)
                     ->where('is_cpsp_processed', true),
 
+            'duplicatePetitions as duplicates_count' => fn($q) =>
+                $this->filterDates($q, $from, $to),
+
             'petitionsReceived as petitions_received_count' => fn($q) => 
-                $this->filterDates($q, $from, $to, 'date_of_petition_received')->where('status', Petition::STATUS_RECEIVED),
+                $this->filterDates($q, $from, $to)->where('status', Petition::STATUS_RECEIVED)->where('is_cpsp_processed', true),
             
             'petitionsReceived as forwardings_out_count' => fn($q) => 
-                $this->filterDates($q, $from, $to, 'date_of_petition_received')
+                $this->filterDates($q, $from, $to)
                     ->where('status', Petition::STATUS_FORWARDED),
             
             'petitionsReceived as vr_received_count' => fn($q) => 
-                $this->filterDates($q, $from, $to, 'date_of_petition_received')
+                $this->filterDates($q, $from, $to)
                     ->where('status', Petition::STATUS_VR_RECEIVED),
             
             'petitionsReceived as decisions_made_count' => fn($q) => 
-                $this->filterDates($q, $from, $to, 'date_of_petition_received')
-                    ->whereIn('status', [Petition::STATUS_CLOSED, Petition::STATUS_SENT_TO_GOVT, Petition::STATUS_SENT_TO_SPC, Petition::STATUS_INTERNAL_VIGILANCE]),
+                $this->filterDates($q, $from, $to)
+                    ->whereIn('status', Petition::FINAL_DECISION_STATUSES),
 
             // Final Decision Type Breakdown
-            'petitionsReceived as decisions_vc_count' => fn($q) => $this->filterDecisionType($q, 'VC', $from, $to),
-            'petitionsReceived as decisions_ve_count' => fn($q) => $this->filterDecisionType($q, 'VE', $from, $to),
-            'petitionsReceived as decisions_pe_count' => fn($q) => $this->filterDecisionType($q, 'PE', $from, $to),
-            'petitionsReceived as decisions_sc_count' => fn($q) => $this->filterDecisionType($q, 'SC', $from, $to),
-            'petitionsReceived as decisions_cv_count' => fn($q) => $this->filterDecisionType($q, 'CV', $from, $to),
-            'petitionsReceived as decisions_internal_vigilance_count' => fn($q) => $this->filterDecisionType($q, 'Internal Vigilance', $from, $to),
-            'petitionsReceived as decisions_icell_count' => fn($q) => $this->filterDecisionType($q, 'ICell', $from, $to),
-            'petitionsReceived as decisions_closed_count' => fn($q) => $this->filterDecisionType($q, 'Closed', $from, $to),
-            'petitionsReceived as decisions_sent_count' => fn($q) => $this->filterDecisionType($q, 'Sent to Govt', $from, $to),
-            'petitionsReceived as decisions_sent_to_spc_count' => fn($q) => $this->filterDecisionType($q, 'Sent to SPC', $from, $to),
+            'petitionsReceived as decisions_vc_count' => fn($q) => $this->filterDecisionType($q, ['VC'], $from, $to),
+            'petitionsReceived as decisions_ve_count' => fn($q) => $this->filterDecisionType($q, ['VE'], $from, $to),
+            'petitionsReceived as decisions_pe_count' => fn($q) => $this->filterDecisionType($q, ['PE'], $from, $to),
+            'petitionsReceived as decisions_sc_count' => fn($q) => $this->filterDecisionType($q, ['SC'], $from, $to),
+            'petitionsReceived as decisions_cv_count' => fn($q) => $this->filterDecisionType($q, ['CV', 'CS'], $from, $to),
+            'petitionsReceived as decisions_internal_vigilance_count' => fn($q) => $this->filterDecisionType($q, ['IV', 'Internal Vigilance', 'Internal_Vigilance'], $from, $to),
+            'petitionsReceived as decisions_icell_count' => fn($q) => $this->filterDecisionType($q, ['ICell'], $from, $to),
+            'petitionsReceived as decisions_closed_count' => fn($q) => $this->filterDecisionType($q, ['Closed'], $from, $to),
+            'petitionsReceived as decisions_sent_count' => fn($q) => $this->filterDecisionType($q, ['Sent to Govt'], $from, $to),
+            'petitionsReceived as decisions_sent_to_spc_count' => fn($q) => $this->filterDecisionType($q, ['Sent to SPC'], $from, $to),
         ]);
     }
 
-    private function filterDates($query, $from, $to, $column)
+    private function filterDates($query, $from, $to, $column = 'date_of_petition_received')
     {
-        if ($from) $query->where($column, '>=', $from);
-        if ($to) $query->where($column, '<=', $to);
-        return $query;
+        if (!$from && !$to) {
+            return $query;
+        }
+        $fromStr = $from instanceof \Carbon\CarbonInterface ? $from->format('Y-m-d') : $from;
+        $toStr = $to instanceof \Carbon\CarbonInterface ? $to->format('Y-m-d') : $to;
+        return $query->applyDateRange($fromStr, $toStr);
     }
 
-    private function filterDecisionType($query, $type, $from, $to)
+    private function filterDecisionType($query, array $types, $from, $to)
     {
-        $this->filterDates($query, $from, $to, 'date_of_petition_received');
-        $query->whereIn('status', [Petition::STATUS_CLOSED, Petition::STATUS_SENT_TO_GOVT, Petition::STATUS_SENT_TO_SPC, Petition::STATUS_INTERNAL_VIGILANCE]);
-        return $query->whereHas('decision', function($q) use ($type) {
-            $q->where('final_decision', $type);
+        $this->filterDates($query, $from, $to);
+        $query->whereIn('status', Petition::FINAL_DECISION_STATUSES);
+        return $query->whereHas('decision', function($q) use ($types) {
+            $q->whereIn('final_decision', $types);
         });
     }
 
