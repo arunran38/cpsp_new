@@ -381,63 +381,24 @@
             </div>
         </div>
 
-        <!-- Report Guide & Abbreviations Legend -->
-        @php
-            $abbreviations = [
-                'VC' => 'Vigilance Case',
-                'VE' => 'Vigilance Enquiry',
-                'PE' => 'Preliminary Enquiry',
-                'SC' => 'Surprise Check',
-                'CV' => 'Confidential Verification',
-                'ICell' => 'Intelligence Cell',
-                'VR' => 'Verification Report',
-                'SPC' => 'State Police Chief',
-            ];
-        @endphp
-        <div class="bg-white border border-slate-200/90 rounded-2xl shadow-md overflow-hidden border-t-2 border-t-indigo-500">
-            <div class="p-4 sm:p-5 space-y-4">
-                <!-- Count Formula Section -->
-                <div>
-                    <div class="flex items-center gap-2 mb-2.5">
-                        <div class="w-6 h-6 rounded-lg bg-indigo-50 border border-indigo-200/80 flex items-center justify-center text-indigo-600">
-                            <i data-lucide="calculator" class="w-3.5 h-3.5"></i>
-                        </div>
-                        <h4 class="text-xs font-black text-slate-800 uppercase tracking-wider">Count Formula:</h4>
-                    </div>
-                    <div class="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-xs">
-                        <div class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80 text-slate-700">
-                            <span class="w-2 h-2 rounded-full bg-indigo-500 shrink-0"></span>
-                            <span><strong class="text-slate-900">Total Petitions</strong> = Inward Petitions Pending + Accepted / Processed</span>
-                        </div>
-                        <div class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-sky-50/70 border border-sky-200/80 text-slate-700">
-                            <span class="w-2 h-2 rounded-full bg-sky-500 shrink-0"></span>
-                            <span><strong class="text-slate-900">Accepted / Processed</strong> = Under Process + Forwarded + VR Received + Final Decisions</span>
-                        </div>
-                        <div class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-amber-50/60 border border-amber-200/80 text-slate-700">
-                            <span class="w-2 h-2 rounded-full bg-amber-500 shrink-0"></span>
-                            <span><strong class="text-slate-900">Linked / Duplicate Petitions</strong> are excluded from Active Total and shown separately</span>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Abbreviations Section -->
-                <div class="pt-3.5 border-t border-slate-200/80">
-                    <div class="flex items-center gap-2 mb-2.5">
-                        <div class="w-6 h-6 rounded-lg bg-teal-50 border border-teal-200/80 flex items-center justify-center text-teal-600">
-                            <i data-lucide="book-open" class="w-3.5 h-3.5"></i>
-                        </div>
-                        <h4 class="text-xs font-black text-slate-800 uppercase tracking-wider">Abbreviations</h4>
-                    </div>
-                    <div class="flex flex-wrap items-center gap-2">
-                        @foreach($abbreviations as $code => $fullLabel)
-                            <div class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200/80 text-xs">
-                                <span class="px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 font-extrabold text-[11px] tracking-wide border border-indigo-200/60">{{ $code }}</span>
-                                <span class="font-medium text-slate-700">{{ $fullLabel }}</span>
-                            </div>
-                        @endforeach
-                    </div>
-                </div>
-            </div>
+        <!-- Compact Count Formula Bar -->
+        <div class="bg-white border border-slate-200/90 rounded-xl shadow-sm px-4 py-2.5 flex flex-wrap items-center gap-2 text-[11px]">
+            <span class="font-black text-slate-700 uppercase tracking-wider flex items-center gap-1.5 mr-1 shrink-0">
+                <i data-lucide="calculator" class="w-3.5 h-3.5 text-indigo-500"></i>
+                Count Formula:
+            </span>
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200/80 text-slate-700">
+                <span class="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0"></span>
+                <span><strong class="text-slate-900">Total</strong> = Inward Pending + Accepted / Processed</span>
+            </span>
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-50/70 border border-sky-200/80 text-slate-700">
+                <span class="w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0"></span>
+                <span><strong class="text-slate-900">Accepted / Processed</strong> = Under Process + Forwarded + VR + Final Decisions</span>
+            </span>
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50/60 border border-amber-200/80 text-slate-700">
+                <span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span>
+                <span><strong class="text-slate-900">Linked / Duplicate</strong> = Excluded from Active Total</span>
+            </span>
         </div>
 
 

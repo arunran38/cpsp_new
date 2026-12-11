@@ -224,13 +224,61 @@
                             <i data-lucide="edit-3" class="w-4 h-4 text-amber-300"></i> Edit in Inward
                         </a>
                     @endif
-                    <a href="{{ url()->previous() }}"
+                    @php
+                        $prevUrl = url()->previous();
+                        $prevPath = $prevUrl ? parse_url($prevUrl, PHP_URL_PATH) : null;
+                        $isSelfOrAction = !$prevUrl
+                            || $prevUrl === url()->current()
+                            || str_contains((string) $prevPath, '/petitions/' . $petition->hashid);
+                        $backToListUrl = $isSelfOrAction ? route('petitions.index', ['tab' => 'all']) : $prevUrl;
+
+                        $hasVisibleOriginal = $petition->originalPetition && (
+                            !$petition->originalPetition->isTSection()
+                            || Auth::user()->canAccessTSection()
+                            || Auth::user()->canAccess('access admin dashboard')
+                        );
+                        $canViewOriginal = $hasVisibleOriginal && Auth::user()->can('view', $petition->originalPetition);
+                    @endphp
+                    <a href="{{ $backToListUrl }}"
                         class="px-4 py-2.5 text-sm font-bold text-slate-950 bg-teal-400 hover:bg-teal-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-400/50 shadow-lg shadow-teal-500/20 flex items-center gap-2 transition-all whitespace-nowrap">
                         <i data-lucide="arrow-left" class="w-4 h-4"></i> Back to List
                     </a>
                 </div>
             </div>
         </div>
+
+        @if($hasVisibleOriginal && $petition->linked_petition_id)
+            @php
+                $isCrossSectionBanner = $petition->isCrossSectionLinked();
+            @endphp
+            <div class="rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs border shadow-sm {{ $isCrossSectionBanner ? 'bg-indigo-50 border-indigo-200' : 'bg-amber-50 border-amber-200' }}">
+                <div class="flex items-center gap-3">
+                    <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 {{ $isCrossSectionBanner ? 'bg-indigo-100 text-indigo-700' : 'bg-amber-100 text-amber-700' }}">
+                        <i data-lucide="link-2" class="w-4 h-4"></i>
+                    </div>
+                    <div>
+                        <span class="font-extrabold text-sm {{ $isCrossSectionBanner ? 'text-indigo-950' : 'text-amber-950' }}">
+                            {{ $isCrossSectionBanner ? 'Linked Cross-Section Reference' : 'Linked Duplicate Petition' }}
+                        </span>
+                        <p class="mt-0.5 {{ $isCrossSectionBanner ? 'text-indigo-800' : 'text-amber-800' }}">
+                            {{ $isCrossSectionBanner ? 'This petition is cross-linked with Receipt No:' : 'This petition is marked as a duplicate of Original Receipt No:' }}
+                            <strong class="font-mono font-bold">{{ $petition->originalPetition->receipt_no }}</strong>
+                        </p>
+                    </div>
+                </div>
+                @if($canViewOriginal)
+                    <a href="{{ route('petitions.show', $petition->originalPetition->hashid) }}"
+                        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl font-bold text-white shadow-sm transition-colors shrink-0 {{ $isCrossSectionBanner ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-amber-600 hover:bg-amber-700' }}">
+                        <span>{{ $isCrossSectionBanner ? 'Open Reference' : 'Open Original' }} ({{ $petition->originalPetition->receipt_no }})</span>
+                        <i data-lucide="arrow-up-right" class="w-3.5 h-3.5"></i>
+                    </a>
+                @elseif($petition->originalPetition->seat)
+                    <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-bold bg-white/80 text-slate-700 border border-slate-200 shrink-0">
+                        Handled by: {{ $petition->originalPetition->seat->seat_name }}
+                    </span>
+                @endif
+            </div>
+        @endif
 
         @if($petition->is_returned_to_inward)
             <div
@@ -1201,7 +1249,6 @@
         </div>
 
         @php
-            $hasVisibleOriginal = $petition->originalPetition && (!$petition->originalPetition->isTSection() || Auth::user()->canAccessTSection() || Auth::user()->canAccess('access admin dashboard'));
             $visibleDuplicates = $petition->duplicates ? $petition->duplicates->filter(function ($d) {
                 return !$d->isTSection() || Auth::user()->canAccessTSection() || Auth::user()->canAccess('access admin dashboard');
             }) : collect();
@@ -1236,11 +1283,20 @@
                                 <tr class="hover:bg-slate-50/50 transition-colors">
                                     <td class="px-6 py-4 font-bold">
                                         <div class="flex items-center gap-2">
-                                            <a href="{{ route('petitions.show', $petition->originalPetition->hashid) }}"
-                                                class="text-indigo-600 hover:text-indigo-800 hover:underline flex items-center gap-1">
-                                                {{ $petition->originalPetition->receipt_no }}
-                                                <i data-lucide="external-link" class="w-3 h-3"></i>
-                                            </a>
+                                            @if($canViewOriginal)
+                                                <a href="{{ route('petitions.show', $petition->originalPetition->hashid) }}"
+                                                    class="text-indigo-600 hover:text-indigo-800 hover:underline flex items-center gap-1">
+                                                    {{ $petition->originalPetition->receipt_no }}
+                                                    <i data-lucide="external-link" class="w-3 h-3"></i>
+                                                </a>
+                                            @else
+                                                <span class="text-slate-800 font-bold">
+                                                    {{ $petition->originalPetition->receipt_no }}
+                                                    @if($petition->originalPetition->seat)
+                                                        <span class="text-xs font-medium text-slate-500">({{ $petition->originalPetition->seat->seat_name }})</span>
+                                                    @endif
+                                                </span>
+                                            @endif
                                             @if($petition->isCrossSectionLinked())
                                                 <span
                                                     class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200">Cross-Section
@@ -1535,7 +1591,11 @@
                                                     </template>
                                                     <template x-if="selectedRecord && selectedRecord.seat_name">
                                                         <span><strong>Seat:</strong> <span
-                                                                x-text="selectedRecord.seat_name"></span></span>
+                                                                x-text="selectedRecord.seat_name + (selectedRecord.user_name ? ' (' + selectedRecord.user_name + ')' : '')"></span></span>
+                                                    </template>
+                                                    <template x-if="selectedRecord && selectedRecord.status">
+                                                        <span><strong>Status:</strong> <span
+                                                                x-text="selectedRecord.status"></span></span>
                                                     </template>
                                                 </div>
                                             </div>
@@ -1581,10 +1641,16 @@
                                                                     class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-teal-50 text-teal-700 border border-teal-200"
                                                                     x-text="'Unit No: ' + result.petition_number_at_unit"></span>
                                                             </template>
+                                                            <template x-if="result.matched_via_duplicate">
+                                                                <span
+                                                                    class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200"
+                                                                    x-text="'Main Petition (searched ' + result.matched_via_duplicate + ')'">
+                                                                </span>
+                                                            </template>
                                                             <template x-if="result.is_duplicate">
                                                                 <span
-                                                                    class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                                                                    Duplicate
+                                                                    class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200"
+                                                                    x-text="result.original_receipt_no ? 'Duplicate of ' + result.original_receipt_no : 'Duplicate'">
                                                                 </span>
                                                             </template>
                                                         </div>
@@ -1615,7 +1681,11 @@
                                                             </template>
                                                             <template x-if="result.seat_name">
                                                                 <span><strong>Seat:</strong> <span
-                                                                        x-text="result.seat_name"></span></span>
+                                                                        x-text="result.seat_name + (result.user_name ? ' (' + result.user_name + ')' : '')"></span></span>
+                                                            </template>
+                                                            <template x-if="result.status">
+                                                                <span><strong>Status:</strong> <span
+                                                                        x-text="result.status"></span></span>
                                                             </template>
                                                         </div>
                                                     </div>

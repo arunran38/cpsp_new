@@ -93,8 +93,7 @@
                                 </div>
                                 <div>
                                     <div class="flex items-center gap-2">
-                                        <span class="text-xs font-bold text-emerald-300 uppercase tracking-wider">Registration
-                                            Successful</span>
+                                        <span class="text-xs font-bold text-emerald-300 uppercase tracking-wider">Registration Successful</span>
                                     </div>
                                     <h3 class="text-base sm:text-lg font-bold text-white mt-0.5">
                                         Receipt No: <span
@@ -105,7 +104,7 @@
                             @if($currentUser && $currentUser->canAccess('print inward receipt'))
                                 <div class="flex items-center gap-3 shrink-0 w-full sm:w-auto justify-end">
                                     <button type="button"
-                                        onclick="window.printInwardReceipt('{{ route('inward.receipt', session('receipt_petition_hashid')) }}')"
+                                        onclick="window.printInwardReceipt('{{ route('inward.receipt', session('receipt_petition_hashid')) }}', true)"
                                         class="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-sm rounded-xl shadow-md transition-all transform hover:-translate-y-0.5 active:translate-y-0 cursor-pointer">
                                         <i data-lucide="printer" class="w-4 h-4 text-slate-950"></i>
                                         <span>Print Receipt</span>
@@ -375,7 +374,7 @@
                                 </button>
 
                                 <!-- Print Receipt Catchy Toggle Pill (Directly beside Submit) -->
-                                <input type="hidden" name="print_receipt" value="0">
+                                <input type="hidden" name="print_receipt" :value="printReceiptOnSave ? '1' : '0'">
                                 <label
                                     class="group relative inline-flex items-center gap-2.5 px-4 py-2.5 rounded-xl cursor-pointer select-none transition-all duration-300 shadow-sm border"
                                     :class="printReceiptOnSave 
@@ -396,7 +395,7 @@
                                         <span>Print Receipt</span>
                                     </div>
 
-                                    <input type="checkbox" name="print_receipt" value="1" x-model="printReceiptOnSave"
+                                    <input type="checkbox" x-model="printReceiptOnSave"
                                         class="sr-only">
                                 </label>
 
@@ -992,14 +991,70 @@
         }
     </script>
     <script>
-        window.printInwardReceipt = function (url) {
+        window.triggerHiddenIframePrint = function (url) {
+            try {
+                const existing = document.getElementById('inwardAutoPrintFrame');
+                if (existing) {
+                    existing.remove();
+                }
+
+                const cleanUrl = new URL(url, window.location.origin);
+                cleanUrl.searchParams.delete('autoprint');
+
+                const iframe = document.createElement('iframe');
+                iframe.id = 'inwardAutoPrintFrame';
+                iframe.setAttribute('aria-hidden', 'true');
+                iframe.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;opacity:0;pointer-events:none;';
+
+                iframe.onload = function () {
+                    setTimeout(function () {
+                        try {
+                            if (iframe.contentWindow) {
+                                iframe.contentWindow.focus();
+                                iframe.contentWindow.print();
+                            }
+                        } catch (err) {
+                            console.error('Hidden iframe receipt print failed:', err);
+                        }
+                    }, 250);
+                };
+
+                iframe.src = cleanUrl.toString();
+                document.body.appendChild(iframe);
+            } catch (e) {
+                console.error('Failed to trigger hidden iframe print:', e);
+            }
+        };
+
+        window.printInwardReceipt = function (url, autoPrint = false) {
+            let targetUrl = url;
+            if (autoPrint) {
+                try {
+                    const parsed = new URL(url, window.location.origin);
+                    parsed.searchParams.set('autoprint', '1');
+                    targetUrl = parsed.toString();
+                } catch (e) { }
+            }
+
             const w = 920;
             const h = 800;
             const left = Math.max(0, (window.screen.width - w) / 2);
             const top = Math.max(0, (window.screen.height - h) / 2);
-            const printWin = window.open(url, 'ReceiptWindow', `width=${w},height=${h},top=${top},left=${left},scrollbars=yes,status=no,toolbar=no,menubar=no,location=no`);
-            if (printWin) {
-                printWin.focus();
+            const printWin = window.open(targetUrl, 'ReceiptWindow', `width=${w},height=${h},top=${top},left=${left},scrollbars=yes,status=no,toolbar=no,menubar=no,location=no`);
+
+            let popupOpened = false;
+            try {
+                if (printWin && !printWin.closed) {
+                    printWin.focus();
+                    popupOpened = true;
+                }
+            } catch (e) {
+                popupOpened = false;
+            }
+
+            // Fallback when browsers block window.open() on DOMContentLoaded redirect
+            if (!popupOpened && autoPrint) {
+                window.triggerHiddenIframePrint(url);
             }
         };
 
@@ -1458,7 +1513,7 @@
         <script>
             document.addEventListener('DOMContentLoaded', function () {
                 try {
-                    window.printInwardReceipt('{{ route('inward.receipt', session('receipt_petition_hashid')) }}');
+                    window.printInwardReceipt('{{ route('inward.receipt', session('receipt_petition_hashid')) }}', true);
                 } catch (e) {
                     console.error('Direct print error:', e);
                 }
@@ -1750,7 +1805,7 @@
 
                             <!-- Catchy Print Receipt Toggle Switch (Left) -->
                             <div class="w-full sm:w-auto flex items-center justify-start">
-                                <input type="hidden" name="print_receipt" value="0">
+                                <input type="hidden" name="print_receipt" :value="printReceiptOnUpdate ? '1' : '0'">
                                 <label
                                     class="group relative inline-flex items-center gap-2.5 px-3.5 py-2 rounded-xl cursor-pointer select-none transition-all duration-300 shadow-sm border"
                                     :class="printReceiptOnUpdate 
@@ -1772,7 +1827,7 @@
                                         <span>Print Receipt</span>
                                     </div>
 
-                                    <input type="checkbox" name="print_receipt" value="1" x-model="printReceiptOnUpdate"
+                                    <input type="checkbox" x-model="printReceiptOnUpdate"
                                         class="sr-only">
                                 </label>
                             </div>

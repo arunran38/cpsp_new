@@ -303,12 +303,12 @@ class UnifiedCountConsistencyTest extends TestCase
         $this->assertSame(1, $unified['vrs']);
         $this->assertSame(1, $unified['decisions']);
 
-        // Diagnostics page displays Under Process, summary banner, abbreviations legend, and drill-down URLs
+        // Diagnostics page displays Under Process, summary banner, compact formula bar, and drill-down URLs
         $allDiag->assertSee('Under', false);
         $allDiag->assertSee('All Sections (CPSP &amp; T-Section)', false);
         $allDiag->assertSee('Period: All Time', false);
         $allDiag->assertSee('Count Formula:', false);
-        $allDiag->assertSee('Vigilance Case', false);
+        $allDiag->assertSee('Excluded from Active Total', false);
         $allDiag->assertSee('Total Incl. Duplicates:', false);
         $allDiag->assertSee('Linked /<br>Duplicate', false);
         $allDiag->assertSee('Accepted /<br>Processed', false);

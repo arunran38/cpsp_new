@@ -77,7 +77,7 @@ class LinkedPetitionCountsTest extends TestCase
                 'original_receipt_no' => $this->originalPetition->receipt_no,
             ]);
 
-        $response->assertRedirect(route('petitions.show', $this->duplicatePetition->hashid));
+        $response->assertRedirect(route('petitions.show', $this->originalPetition->hashid));
 
         $this->duplicatePetition->refresh();
         $this->assertSame($this->originalPetition->petition_id, $this->duplicatePetition->linked_petition_id);

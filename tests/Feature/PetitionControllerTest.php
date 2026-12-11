@@ -515,7 +515,7 @@ class PetitionControllerTest extends TestCase
         ]);
 
         $duplicate = Petition::where('receipt_no', 'DUPLICATE-NEW-1')->firstOrFail();
-        $response->assertRedirect(route('petitions.show', $duplicate->hashid))
+        $response->assertRedirect(route('petitions.show', $legacyPetition->hashid))
             ->assertSessionHas('success');
         $this->assertSame($legacyPetition->petition_id, $duplicate->linked_petition_id);
         $this->assertSame(Petition::STATUS_DUPLICATE, $duplicate->status);
@@ -567,11 +567,20 @@ class PetitionControllerTest extends TestCase
             ]);
 
         $response->assertOk()
-            ->assertJsonPath('redirect_url', route('petitions.show', $duplicate->hashid));
+            ->assertJsonPath('redirect_url', route('petitions.show', $original->hashid));
         $this->assertSame(
-            'Petition successfully linked as a duplicate of ' . $original->receipt_no . '.',
+            'Petition (' . $duplicate->receipt_no . ') successfully linked as a duplicate of ' . $original->receipt_no . '.',
             $response->json('message')
         );
+
+        // Visiting the duplicate petition displays the top Linked Duplicate banner + safe Back to List fallback
+        $dupShow = $this->actingAs($this->user)
+            ->from(route('petitions.show', $duplicate->hashid))
+            ->get(route('petitions.show', $duplicate->hashid));
+        $dupShow->assertOk();
+        $dupShow->assertSee('Linked Duplicate Petition');
+        $dupShow->assertSee('Open Original (' . $original->receipt_no . ')');
+        $dupShow->assertSee(route('petitions.index', ['tab' => 'all']), false);
         $this->assertSame(1, Address::where('petition_id', $original->petition_id)->count());
         $this->assertDatabaseHas('petitions', [
             'petition_id' => $duplicate->petition_id,

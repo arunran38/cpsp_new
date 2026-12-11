@@ -852,6 +852,18 @@
             window.focus();
         });
 
+        window.addEventListener('load', function () {
+            try {
+                const params = new URLSearchParams(window.location.search);
+                if (params.get('autoprint') === '1') {
+                    setTimeout(function () {
+                        window.focus();
+                        window.print();
+                    }, 200);
+                }
+            } catch (e) { }
+        });
+
         // Use Esc key for exit
         window.addEventListener('keydown', function (e) {
             if (e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27) {

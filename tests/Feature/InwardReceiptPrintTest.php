@@ -63,6 +63,8 @@ class InwardReceiptPrintTest extends TestCase
         $response->assertSee('VIGILANCE &amp; ANTI-CORRUPTION BUREAU', false);
         $response->assertSee('Government of Kerala');
         $response->assertSee('cut-line');
+        $response->assertSee("params.get('autoprint') === '1'", false);
+        $response->assertSee('window.print()');
 
         // Strictly excluded contents
         $response->assertDontSee('Cut along this line');
@@ -182,6 +184,8 @@ class InwardReceiptPrintTest extends TestCase
         $followResponse->assertSee('INW/2026/RECEIPT-TEST');
         $followResponse->assertSee('Print Receipt');
         $followResponse->assertSee('window.printInwardReceipt');
+        $followResponse->assertSee('window.triggerHiddenIframePrint');
+        $followResponse->assertSee("', true);", false);
     }
 
     public function test_view_inward_petitions_table_renders_actions_column_and_print_receipt_button(): void

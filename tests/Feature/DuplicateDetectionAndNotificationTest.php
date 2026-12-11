@@ -4,6 +4,8 @@ namespace Tests\Feature;
 
 use App\Models\Address;
 use App\Models\AppNotification;
+use App\Models\DepartmentList;
+use App\Models\District;
 use App\Models\Petition;
 use App\Models\Seat;
 use App\Models\SeatUser;
@@ -233,5 +235,226 @@ class DuplicateDetectionAndNotificationTest extends TestCase
             ->unread()
             ->count();
         $this->assertEquals(0, $remainingUnread);
+    }
+
+    /**
+     * Test that generic placeholders, common surnames, and generic description noise do not trigger false positives.
+     */
+    public function test_rejects_generic_placeholders_common_surnames_and_weak_noise(): void
+    {
+        $district = District::firstOrCreate(['district_code' => 'KKD'], ['district_name' => 'Kozhikode']);
+
+        // Existing petition with Unknown party & generic description words
+        $noisePetition = Petition::create([
+            'receipt_no' => 'NOISE-1/2026',
+            'date_of_petition_received' => now()->toDateString(),
+            'concerned_district_id' => $district->district_id,
+            'nature_of_petition' => 'General Inward',
+            'mode_of_petition_received' => 'Direct',
+            'description' => 'Complaint against officer in Kerala regarding vigilance enquiry report.',
+            'status' => Petition::STATUS_RECEIVED,
+            'seat_id' => $this->cpspSeat->seat_id,
+            'user_id' => $this->cpspUser->user_id,
+        ]);
+        Address::create([
+            'petition_id' => $noisePetition->petition_id,
+            'person_type' => 'Complainant',
+            'person_name' => 'Unknown',
+            'full_address' => 'Kozhikode, Kerala',
+        ]);
+        Address::create([
+            'petition_id' => $noisePetition->petition_id,
+            'person_type' => 'Accused',
+            'person_name' => 'Anonymous',
+            'full_address' => 'Kozhikode, Kerala',
+        ]);
+
+        // Existing petition with distinct first names + common suffixes ("Kumar" / "Nair")
+        $surnamePetition = Petition::create([
+            'receipt_no' => 'NOISE-2/2026',
+            'date_of_petition_received' => now()->toDateString(),
+            'concerned_district_id' => $district->district_id,
+            'nature_of_petition' => 'General Inward',
+            'mode_of_petition_received' => 'Direct',
+            'description' => 'Bribery incident in public works contractor billing.',
+            'status' => Petition::STATUS_RECEIVED,
+            'seat_id' => $this->cpspSeat->seat_id,
+            'user_id' => $this->cpspUser->user_id,
+        ]);
+        Address::create([
+            'petition_id' => $surnamePetition->petition_id,
+            'person_type' => 'Complainant',
+            'person_name' => 'Ajay Kumar',
+            'full_address' => 'Nadakkavu, Kozhikode',
+        ]);
+        Address::create([
+            'petition_id' => $surnamePetition->petition_id,
+            'person_type' => 'Accused',
+            'person_name' => 'Ravi Nair',
+            'full_address' => 'Civil Station, Kozhikode',
+        ]);
+
+        // 1. Placeholders + stop-word description must return empty
+        $this->assertEmpty(DuplicateDetectionService::checkDuplicates(
+            [['name' => 'Unknown']],
+            [['name' => 'Anonymous']],
+            'Petition complaint against police officer regarding vigilance inquiry.',
+            'General Inward',
+            $this->cpspUser,
+            $district->district_id
+        ));
+
+        // 2. Different people sharing only common surnames ("Kumar" / "Nair") must return empty
+        $this->assertEmpty(DuplicateDetectionService::checkDuplicates(
+            [['name' => 'Vijay Kumar']],
+            [['name' => 'Anil Nair']],
+            'Allegation regarding land mutation dispute.',
+            'General Inward',
+            $this->cpspUser,
+            $district->district_id
+        ));
+
+        // 3. Same complainant against an unrelated accused in same district with unrelated subject stays below threshold
+        $this->assertEmpty(DuplicateDetectionService::checkDuplicates(
+            [['name' => 'Ajay Kumar']],
+            [['name' => 'Mohan Menon']],
+            'Scholarship fund delay in education office.',
+            'General Inward',
+            $this->cpspUser,
+            $district->district_id
+        ));
+    }
+
+    /**
+     * Test weighted multi-factor scoring sorts exact/multi-field duplicates first,
+     * exposes clear match indicators, and excludes returned/already-linked petitions.
+     */
+    public function test_multi_factor_scoring_prioritizes_relevance_and_excludes_inactive_petitions(): void
+    {
+        $district = District::firstOrCreate(['district_code' => 'KKD'], ['district_name' => 'Kozhikode']);
+        $department = DepartmentList::firstOrCreate(['department_name' => 'Revenue Department']);
+
+        // Lower-relevance match: same complainant + same subject + same district, different accused
+        $partialPetition = Petition::create([
+            'receipt_no' => 'REL-PARTIAL/2026',
+            'date_of_petition_received' => now()->toDateString(),
+            'concerned_district_id' => $district->district_id,
+            'nature_of_petition' => 'Corruption Complaint',
+            'mode_of_petition_received' => 'Direct',
+            'description' => 'Illegal sand mining and river bank encroachment by quarry contractor.',
+            'status' => Petition::STATUS_RECEIVED,
+            'seat_id' => $this->cpspSeat->seat_id,
+            'user_id' => $this->cpspUser->user_id,
+        ]);
+        Address::create([
+            'petition_id' => $partialPetition->petition_id,
+            'person_type' => 'Complainant',
+            'person_name' => 'Hari Krishnan',
+            'district_id' => $district->district_id,
+            'full_address' => 'Beypore, Kozhikode',
+        ]);
+        Address::create([
+            'petition_id' => $partialPetition->petition_id,
+            'person_type' => 'Accused',
+            'person_name' => 'Mahesh Pillai',
+            'full_address' => 'Palayam, Kozhikode',
+        ]);
+
+        // High-relevance exact match: PEN + both party names + subject + district + dept
+        $exactPetition = Petition::create([
+            'receipt_no' => 'REL-EXACT/2026',
+            'date_of_petition_received' => now()->subDays(5)->toDateString(),
+            'concerned_district_id' => $district->district_id,
+            'nature_of_petition' => 'Corruption Complaint',
+            'mode_of_petition_received' => 'Direct',
+            'description' => 'Illegal sand mining near river bank by contractor with bribe demand.',
+            'status' => Petition::STATUS_RECEIVED,
+            'seat_id' => $this->cpspSeat->seat_id,
+            'user_id' => $this->cpspUser->user_id,
+        ]);
+        Address::create([
+            'petition_id' => $exactPetition->petition_id,
+            'person_type' => 'Complainant',
+            'person_name' => 'Hari Krishnan',
+            'district_id' => $district->district_id,
+            'full_address' => 'Beypore, Kozhikode',
+        ]);
+        Address::create([
+            'petition_id' => $exactPetition->petition_id,
+            'person_type' => 'Accused',
+            'person_name' => 'Gopan Menon',
+            'pen_number' => 'PEN998877',
+            'department_id' => $department->id,
+            'district_id' => $district->district_id,
+            'full_address' => 'Revenue Office, Kozhikode',
+        ]);
+
+        // Excluded petitions: Returned to Inward & already marked Duplicate
+        $returnedPetition = Petition::create([
+            'receipt_no' => 'REL-RET/2026',
+            'date_of_petition_received' => now()->toDateString(),
+            'concerned_district_id' => $district->district_id,
+            'nature_of_petition' => 'Corruption Complaint',
+            'mode_of_petition_received' => 'Direct',
+            'description' => 'Illegal sand mining near river bank.',
+            'status' => Petition::STATUS_RECEIVED,
+            'is_returned_to_inward' => true,
+            'seat_id' => $this->cpspSeat->seat_id,
+            'user_id' => $this->cpspUser->user_id,
+        ]);
+        Address::create(['petition_id' => $returnedPetition->petition_id, 'person_type' => 'Complainant', 'person_name' => 'Hari Krishnan', 'full_address' => 'Beypore, Kozhikode']);
+        Address::create(['petition_id' => $returnedPetition->petition_id, 'person_type' => 'Accused', 'person_name' => 'Gopan Menon', 'full_address' => 'Revenue Office, Kozhikode']);
+
+        $dupPetition = Petition::create([
+            'receipt_no' => 'REL-DUP/2026',
+            'date_of_petition_received' => now()->toDateString(),
+            'concerned_district_id' => $district->district_id,
+            'nature_of_petition' => 'Corruption Complaint',
+            'mode_of_petition_received' => 'Direct',
+            'description' => 'Illegal sand mining near river bank.',
+            'status' => Petition::STATUS_DUPLICATE,
+            'linked_petition_id' => $exactPetition->petition_id,
+            'seat_id' => $this->cpspSeat->seat_id,
+            'user_id' => $this->cpspUser->user_id,
+        ]);
+        Address::create(['petition_id' => $dupPetition->petition_id, 'person_type' => 'Complainant', 'person_name' => 'Hari Krishnan', 'full_address' => 'Beypore, Kozhikode']);
+        Address::create(['petition_id' => $dupPetition->petition_id, 'person_type' => 'Accused', 'person_name' => 'Gopan Menon', 'full_address' => 'Revenue Office, Kozhikode']);
+
+        $response = $this->actingAs($this->cpspUser)
+            ->postJson(route('petitions.checkDuplicates'), [
+                'complainants' => [['name' => 'Hari Krishnan', 'addresses' => [['district_id' => $district->district_id]]]],
+                'accused' => [['name' => 'Gopan Menon', 'pen_number' => 'PEN998877', 'department_id' => $department->id]],
+                'description' => 'Illegal sand mining and river bank encroachment by quarry contractor.',
+                'nature_of_petition' => 'Corruption Complaint',
+                'concerned_district_id' => $district->district_id,
+            ]);
+
+        $response->assertStatus(200);
+        $results = $response->json();
+
+        $this->assertCount(2, $results);
+        $this->assertEquals('REL-EXACT/2026', $results[0]['receipt_no']);
+        $this->assertEquals('REL-PARTIAL/2026', $results[1]['receipt_no']);
+        $this->assertGreaterThan($results[1]['match_confidence'], $results[0]['match_confidence']);
+        $this->assertContains('PEN Number Match', $results[0]['match_reasons']);
+        $this->assertContains('Complainant Exact Match', $results[0]['match_reasons']);
+        $this->assertContains('Suspect Exact Match', $results[0]['match_reasons']);
+        $this->assertContains('Same District', $results[0]['match_reasons']);
+
+        // Exclude self when editing $exactPetition
+        $editResponse = $this->actingAs($this->cpspUser)
+            ->postJson(route('petitions.checkDuplicates'), [
+                'complainants' => [['name' => 'Hari Krishnan']],
+                'accused' => [['name' => 'Gopan Menon', 'pen_number' => 'PEN998877']],
+                'description' => 'Illegal sand mining and river bank encroachment by quarry contractor.',
+                'nature_of_petition' => 'Corruption Complaint',
+                'concerned_district_id' => $district->district_id,
+                'exclude_id' => $exactPetition->petition_id,
+            ]);
+
+        $editResponse->assertStatus(200);
+        $editReceiptNos = collect($editResponse->json())->pluck('receipt_no')->toArray();
+        $this->assertNotContains('REL-EXACT/2026', $editReceiptNos);
+        $this->assertContains('REL-PARTIAL/2026', $editReceiptNos);
     }
 }

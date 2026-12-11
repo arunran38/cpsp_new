@@ -892,16 +892,10 @@ class PetitionController extends Controller
                 abort_unless($request->user()->canAccess('link petitions'), 403, 'Unauthorized to link duplicate petitions.');
 
                 $originalPetition = Petition::where('receipt_no', $request->input('duplicate_link_number'))->firstOrFail();
-                $this->authorize('view', $originalPetition);
+                $this->authorize('linkTarget', $originalPetition);
 
-                $visitedPetitionIds = [];
-                while ($originalPetition->linked_petition_id) {
-                    if (in_array($originalPetition->petition_id, $visitedPetitionIds, true)) {
-                        abort(422, 'Could not resolve the root original petition.');
-                    }
-                    $visitedPetitionIds[] = $originalPetition->petition_id;
-                    $originalPetition = Petition::findOrFail($originalPetition->linked_petition_id);
-                    $this->authorize('view', $originalPetition);
+                if ($dupError = $this->rejectIfTargetIsDuplicate($originalPetition)) {
+                    return back()->with('error', $dupError)->withInput();
                 }
 
                 $currentSeat = $request->user()?->currentSeatUser();
@@ -928,8 +922,12 @@ class PetitionController extends Controller
                     ->where('type', 'create')
                     ->delete();
 
-                return redirect()->route('petitions.show', $petition->hashid)
-                    ->with('success', 'Petition successfully registered as a duplicate of ' . $originalPetition->receipt_no . '.');
+                $redirectUrl = $request->user()->can('view', $originalPetition)
+                    ? route('petitions.show', $originalPetition->hashid)
+                    : route('petitions.show', $petition->hashid);
+
+                return redirect($redirectUrl)
+                    ->with('success', 'Petition (' . $petition->receipt_no . ') successfully registered as a duplicate of ' . $originalPetition->receipt_no . '.');
             }
 
             $petition = $this->petitionService->store($request->validated(), $request->file('evidence_files') ?? []);
@@ -1287,7 +1285,7 @@ class PetitionController extends Controller
             return back()->with('error', 'Target petition not found. Please check the receipt number.');
         }
 
-        $this->authorize('view', $originalPetition);
+        $this->authorize('linkTarget', $originalPetition);
 
         if ($originalPetition->petition_id === $petition->petition_id) {
             if ($request->expectsJson()) {
@@ -1296,36 +1294,24 @@ class PetitionController extends Controller
             return back()->with('error', 'Cannot link a petition to itself.');
         }
 
+        // Reject linking directly to a petition that is already marked as a Duplicate
+        if ($dupError = $this->rejectIfTargetIsDuplicate($originalPetition)) {
+            if ($request->expectsJson()) {
+                return response()->json(['message' => $dupError], 422);
+            }
+            return back()->with('error', $dupError);
+        }
+
         // Check if this is a cross-section link (T-Section <-> CPSP)
         $isCrossSection = ($petition->isTSection() !== $originalPetition->isTSection());
 
-        if (!$isCrossSection) {
-            // If the target petition is already a duplicate, resolve to its root original petition
-            $visitedPetitionIds = [];
-            while ($originalPetition->linked_petition_id && !$originalPetition->isCrossSectionLinked()) {
-                if (in_array($originalPetition->petition_id, $visitedPetitionIds, true)) {
-                    if ($request->expectsJson()) {
-                        return response()->json(['message' => 'Could not resolve the root original petition.'], 422);
-                    }
-                    return back()->with('error', 'Could not resolve the root original petition.');
-                }
-                $visitedPetitionIds[] = $originalPetition->petition_id;
-                $originalPetition = Petition::find($originalPetition->linked_petition_id);
-                if (!$originalPetition) {
-                    if ($request->expectsJson()) {
-                        return response()->json(['message' => 'Could not resolve the root original petition.'], 422);
-                    }
-                    return back()->with('error', 'Could not resolve the root original petition.');
-                }
-                $this->authorize('view', $originalPetition);
-            }
-        }
-
-        if ($originalPetition->petition_id === $petition->petition_id) {
+        // Prevent multi-level duplicate chains (a petition with existing linked children cannot itself become a duplicate)
+        if (!$isCrossSection && $petition->duplicates()->exists()) {
+            $msg = 'Cannot mark this petition as a duplicate because other petitions are already linked to it. Please unlink them first.';
             if ($request->expectsJson()) {
-                return response()->json(['message' => 'Cannot link a petition to itself or create a duplicate cycle.'], 422);
+                return response()->json(['message' => $msg], 422);
             }
-            return back()->with('error', 'Cannot link a petition to itself or create a duplicate cycle.');
+            return back()->with('error', $msg);
         }
 
         \Illuminate\Support\Facades\DB::transaction(function () use ($petition, $originalPetition, $isCrossSection) {
@@ -1357,17 +1343,59 @@ class PetitionController extends Controller
                 ]);
 
                 foreach ($petition->uploads as $upload) {
-                    $newUpload = $upload->replicate();
-                    $newUpload->petition_id = $originalPetition->petition_id;
-                    $newUpload->save();
+                    $alreadyOnOriginal = Upload::where('petition_id', $originalPetition->petition_id)
+                        ->where('file_path', $upload->file_path)
+                        ->exists();
+                    if (!$alreadyOnOriginal) {
+                        $newUpload = $upload->replicate();
+                        $newUpload->petition_id = $originalPetition->petition_id;
+                        $newUpload->save();
+                    }
                 }
+            }
+
+            AuditLog::record(
+                action: $isCrossSection ? 'LINK_CROSS_SECTION' : 'LINK_DUPLICATE',
+                module: 'Petitions',
+                description: ($isCrossSection
+                    ? "Petition #{$petition->receipt_no} cross-linked to #{$originalPetition->receipt_no}"
+                    : "Petition #{$petition->receipt_no} linked as duplicate of #{$originalPetition->receipt_no}"),
+                properties: [
+                    'petition_id' => $petition->petition_id,
+                    'receipt_no' => $petition->receipt_no,
+                    'original_petition_id' => $originalPetition->petition_id,
+                    'original_receipt_no' => $originalPetition->receipt_no,
+                    'is_cross_section' => $isCrossSection,
+                    'actor_seat_id' => $currentSeatId,
+                ],
+                user: $user
+            );
+
+            if (!$isCrossSection && $originalPetition->seat_id && $originalPetition->seat_id !== $currentSeatId) {
+                $actorSeatName = $currentSeat?->seat?->seat_name ?? 'Another Seat';
+                $actorName = $user?->name ?? 'User';
+                \App\Services\NotificationService::sendToSeat(
+                    $originalPetition->seat_id,
+                    'duplicate_linked',
+                    'Duplicate Petition Linked',
+                    "Petition {$petition->receipt_no} was linked as a duplicate of {$originalPetition->receipt_no} by {$actorName} ({$actorSeatName}).",
+                    route('petitions.show', $originalPetition->hashid),
+                    'link-2',
+                    'teal',
+                    [
+                        'petition_id' => $petition->petition_id,
+                        'original_petition_id' => $originalPetition->petition_id,
+                    ]
+                );
             }
         });
 
         $message = $isCrossSection
             ? 'Petition successfully linked as a related reference to ' . $originalPetition->receipt_no . '.'
-            : 'Petition successfully linked as a duplicate of ' . $originalPetition->receipt_no . '.';
-        $redirectUrl = route('petitions.show', $petition->hashid);
+            : 'Petition (' . $petition->receipt_no . ') successfully linked as a duplicate of ' . $originalPetition->receipt_no . '.';
+        $redirectUrl = (!$isCrossSection && Auth::user()->can('view', $originalPetition))
+            ? route('petitions.show', $originalPetition->hashid)
+            : route('petitions.show', $petition->hashid);
 
         if ($request->expectsJson()) {
             return response()->json([
@@ -1377,6 +1405,24 @@ class PetitionController extends Controller
         }
 
         return redirect($redirectUrl)->with('success', $message);
+    }
+
+    /**
+     * Reject attempts to link another petition directly to an existing Duplicate petition.
+     */
+    private function rejectIfTargetIsDuplicate(Petition $targetPetition): ?string
+    {
+        if (
+            $targetPetition->status === Petition::STATUS_DUPLICATE
+            || ($targetPetition->linked_petition_id && !$targetPetition->isCrossSectionLinked())
+        ) {
+            $rootReceipt = $targetPetition->originalPetition?->receipt_no;
+            return $rootReceipt
+                ? "Petition {$targetPetition->receipt_no} is already a duplicate of {$rootReceipt}. Please link directly to the main petition ({$rootReceipt})."
+                : "Petition {$targetPetition->receipt_no} is already marked as a duplicate. Please link directly to a main petition.";
+        }
+
+        return null;
     }
 
     /**
@@ -1404,6 +1450,21 @@ class PetitionController extends Controller
 
         $this->unlinkPetitionRecord($petition, $user, $currentSeatId, $originalPetition);
 
+        AuditLog::record(
+            action: $isCrossSection ? 'UNLINK_CROSS_SECTION' : 'UNLINK_DUPLICATE',
+            module: 'Petitions',
+            description: "Petition #{$petition->receipt_no} unlinked from #" . ($originalPetition?->receipt_no ?? 'Original'),
+            properties: [
+                'petition_id' => $petition->petition_id,
+                'receipt_no' => $petition->receipt_no,
+                'original_petition_id' => $originalPetition?->petition_id,
+                'original_receipt_no' => $originalPetition?->receipt_no,
+                'is_cross_section' => $isCrossSection,
+                'actor_seat_id' => $currentSeatId,
+            ],
+            user: $user
+        );
+
         if ($isCrossSection) {
             return redirect()->route('petitions.show', $petition->hashid)->with('success', 'Cross-section petition reference unlinked successfully.');
         }
@@ -1420,10 +1481,22 @@ class PetitionController extends Controller
      */
     public function searchDuplicates(Request $request)
     {
-        $query = $request->input('q');
+        $user = Auth::user();
+        abort_unless(
+            $user->canAccess('link petitions')
+            || $user->canLinkRelatedPetitions()
+            || $user->canAccess('view duplicate warnings')
+            || $user->canAccess('create petitions')
+            || $user->canAccess('update petitions')
+            || $user->canAccess('access admin dashboard'),
+            403,
+            'Unauthorized to search petitions for linking.'
+        );
+
+        $query = $request->input('q', '');
         $excludeId = $request->input('exclude');
 
-        $results = \App\Services\DuplicateDetectionService::searchDuplicates($query, $excludeId, Auth::user());
+        $results = \App\Services\DuplicateDetectionService::searchDuplicates($query, $excludeId, $user);
 
         return response()->json($results);
     }
@@ -1512,13 +1585,24 @@ class PetitionController extends Controller
         $accused = $request->input('accused', []);
         $description = $request->input('description');
         $nature = $request->input('nature_of_petition');
+        $concernedDistrictId = $request->filled('concerned_district_id')
+            ? (int) $request->input('concerned_district_id')
+            : null;
+        $excludeId = null;
+        if ($request->filled('exclude_id')) {
+            $rawExclude = $request->input('exclude_id');
+            $decoded = HashidService::decode($rawExclude);
+            $excludeId = $decoded !== null ? (int) $decoded : (is_numeric($rawExclude) ? (int) $rawExclude : null);
+        }
 
         $duplicates = \App\Services\DuplicateDetectionService::checkDuplicates(
             $complainants,
             $accused,
             $description,
             $nature,
-            Auth::user()
+            Auth::user(),
+            $concernedDistrictId,
+            $excludeId
         );
 
         return response()->json($duplicates);

@@ -100,6 +100,45 @@ class PetitionPolicy
     }
 
     /**
+     * Determine whether the user can link another petition to this target petition as its original/reference.
+     * CPSP-section users with link clearance can link to any active CPSP petition regardless of seat/creator.
+     */
+    public function linkTarget(User $user, Petition $originalPetition): bool
+    {
+        if (!$user->canAccess('link petitions') && !$user->canLinkRelatedPetitions()) {
+            return false;
+        }
+
+        if ($originalPetition->is_returned_to_inward) {
+            return false;
+        }
+
+        // Confidentiality isolation for T-Section originals
+        if ($originalPetition->isTSection()) {
+            if (!$user->canAccessTSection() && !$user->canAccessTSectionPending() && !$user->canAccess('access admin dashboard')) {
+                return false;
+            }
+            return true;
+        }
+
+        // CPSP target petition: Admin or any CPSP-section cleared user with link privilege can link across all CPSP seats
+        if ($user->canAccess('access admin dashboard')
+            || $user->hasRole(['super admin', 'Super Admin', 'developer', 'Developer', 'admin', 'Admin'])
+            || $user->canAccessCpspSection()) {
+            return true;
+        }
+
+        // Cross-section link target (e.g. T-Section officer linking to a CPSP petition)
+        if ($user->canLinkRelatedPetitions() && $user->canViewCpspPetitionsReadOnly()) {
+            return !$originalPetition->isFromInward()
+                || $originalPetition->is_cpsp_processed
+                || $originalPetition->user_id === ($user->user_id ?? $user->id);
+        }
+
+        return $this->authorizeView($user, $originalPetition);
+    }
+
+    /**
      * Internal authorization logic for viewing a petition.
      */
     private function authorizeView(User $user, Petition $petition): bool

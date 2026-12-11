@@ -1155,6 +1155,17 @@
                                         </template>
                                     </div>
 
+                                    <!-- Match Reasons Indicator Breakdown -->
+                                    <template x-if="dup.match_reasons && dup.match_reasons.length > 0">
+                                        <div class="flex flex-wrap items-center gap-1.5">
+                                            <span class="text-[11px] font-bold text-slate-400 uppercase tracking-wider mr-0.5">Matched on:</span>
+                                            <template x-for="(reason, rIdx) in dup.match_reasons" :key="rIdx">
+                                                <span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200"
+                                                    x-text="reason"></span>
+                                            </template>
+                                        </div>
+                                    </template>
+
                                     <!-- Middle Row: Complainant, Suspect, Seat & User Details -->
                                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                                         <div class="flex items-start gap-3">
@@ -1504,6 +1515,15 @@
                     }, { deep: true });
                     this.$watch('complainants', () => {
                         if (this.step === 3) this.debouncedCheckDuplicates();
+                    }, { deep: true });
+                    this.$watch('petitionDetails.description', () => {
+                        if (this.step === 3) this.debouncedCheckDuplicates();
+                    });
+                    this.$watch('petitionDetails.nature', () => {
+                        if (this.step === 3) this.debouncedCheckDuplicates();
+                    });
+                    this.$watch('petitionDetails.concerned_district_id', () => {
+                        if (this.step === 3) this.debouncedCheckDuplicates();
                     });
                     this.$watch('step', (newStep) => {
                         if (newStep === 3) this.debouncedCheckDuplicates();
@@ -1530,7 +1550,8 @@
                             complainants: this.complainants,
                             accused: this.accused,
                             description: this.petitionDetails.description,
-                            nature_of_petition: this.petitionDetails.nature
+                            nature_of_petition: this.petitionDetails.nature,
+                            concerned_district_id: this.petitionDetails.concerned_district_id || null
                         })
                     })
                         .then(res => res.json())
